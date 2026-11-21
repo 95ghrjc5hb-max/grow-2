@@ -1,8 +1,8 @@
 import { Worker, UnrecoverableError } from 'bullmq';
 import axios from 'axios';
-import { redisWorkerConnection } from '../config/queue.js';
 import { supabase } from '../config/supabase.js';
-
+import { decryptToken } from '../utils/tokenCrypto.js';
+import { redisWorkerConnection } from '../config/queue.js';
 // ─── CONFIG ──────────────────────────────────────────────────────────────────
 // 131047: 24h window expired | 131030/131031: Recipient not allowed | 132000: Template mismatch
 // 131026: Undeliverable | 131051: Unsupported msg type | 131042: WABA payment issue | 10, 200: Permission/Block
@@ -234,14 +234,21 @@ export const outboundWorker = new Worker(
       throw new Error(`DB_FETCH_FAILED: ${dbError.message}`);
     }
 
-    const accessToken = getIntegrationField(integration, ['access_token', 'accessToken']);
+   const rawAccessToken = getIntegrationField(integration, ['access_token', 'accessToken', 'apiKey']);
+    let accessToken = null;
+    try {
+      accessToken = rawAccessToken ? decryptToken(rawAccessToken) : null;
+    } catch (decErr) {
+      console.error(`[WORKER] Token decryption failed for Org:${orgId} Integration:${integrationId}: ${decErr.message}`);
+      await updateOutboundMessageStatus(messageId, { status: 'failed', error: 'Token decryption failed' });
+      throw new UnrecoverableError(`Token decryption failed for Integration ${integrationId}`);
+    }
 
     if (!integration || !accessToken) {
       console.error(`[WORKER] Integration missing or no token. Org:${orgId} Integration:${integrationId}`);
       await updateOutboundMessageStatus(messageId, { status: 'failed', error: 'Integration or credentials missing' });
       throw new UnrecoverableError(`Integration ${integrationId} missing or has no token`);
     }
-
     if (
       integration.status === 'disconnected' ||
       integration.status === 'needs_reauth' ||

@@ -52,7 +52,7 @@ export const getConversations = async (req, res) => {
   }
 };
 
-// 2. Send Manual Outbound Message (Text / Image / Image + Caption) via BullMQ Queue
+// 2. Send Manual Outbound Message (Text / Image / Voice Audio) via BullMQ Queue
 export const sendManualMessage = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
@@ -67,18 +67,27 @@ export const sendManualMessage = async (req, res) => {
       conversationId,
       imageBase64 = null,
       imageMimeType = null,
+      audioBase64 = null,
+      audioMimeType = null,
     } = req.body;
 
     const cleanText = typeof messageText === 'string' ? messageText.trim() : '';
 
-    if (!customerPhone || (!cleanText && !imageBase64)) {
+    if (!customerPhone || (!cleanText && !imageBase64 && !audioBase64)) {
       return res.status(400).json({
         success: false,
-        error: 'Missing recipient or message content (text or image required).',
+        error: 'Missing recipient or message content (text, image, or voice required).',
       });
     }
 
-    // Rule 1: Caption max 1024 chars (WhatsApp limit)
+    if (imageBase64 && audioBase64) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot send image and voice in the same message.',
+      });
+    }
+
+    // Rule 1: Caption/text max 1024 chars (WhatsApp limit)
     if (cleanText.length > 1024) {
       return res.status(400).json({
         success: false,
@@ -134,8 +143,10 @@ export const sendManualMessage = async (req, res) => {
       }
     }
 
-    // 3. Rule 1 & 5: Validate and upload image to Supabase Storage (if image provided)
     let uploadedImageUrl = null;
+    let uploadedAudioUrl = null;
+
+    // 3A. Validate & Upload Image (JPG, PNG, WEBP, Max 5MB)
     if (imageBase64) {
       const allowedMimes = {
         'image/jpeg': 'jpg',
@@ -155,7 +166,6 @@ export const sendManualMessage = async (req, res) => {
       const base64Clean = String(imageBase64).replace(/^data:image\/\w+;base64,/, '');
       const buffer = Buffer.from(base64Clean, 'base64');
 
-      // Verify actual binary magic bytes (blocks disguised SVG/EXE/HTML)
       const isJpeg = buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
       const isPng =
         buffer.length > 4 &&
@@ -191,7 +201,7 @@ export const sendManualMessage = async (req, res) => {
         .upload(filePath, buffer, { contentType, upsert: false });
 
       if (uploadErr) {
-        console.error('[SUPABASE UPLOAD ERROR]:', uploadErr.message);
+        console.error('[SUPABASE IMAGE UPLOAD ERROR]:', uploadErr.message);
         return res.status(500).json({
           success: false,
           error: `Image upload failed: ${uploadErr.message}`,
@@ -209,7 +219,72 @@ export const sendManualMessage = async (req, res) => {
       }
     }
 
-    // 4. Rule 2: Count 1 message = 1 usage credit (Image + Caption = 1 credit, never double counted)
+    // 3B. Validate & Upload Voice Audio (OGG, MP4/M4A, MP3/MPEG, WEBM, Max 10MB)
+    if (audioBase64) {
+      const cleanMime = String(audioMimeType || 'audio/ogg').split(';')[0].trim().toLowerCase();
+      const allowedAudioMimes = {
+        'audio/ogg': { ext: 'ogg', contentType: 'audio/ogg' },
+        'audio/opus': { ext: 'ogg', contentType: 'audio/ogg' },
+        'audio/mp4': { ext: 'm4a', contentType: 'audio/mp4' },
+        'audio/aac': { ext: 'm4a', contentType: 'audio/mp4' },
+        'audio/x-m4a': { ext: 'm4a', contentType: 'audio/mp4' },
+        'audio/mpeg': { ext: 'mp3', contentType: 'audio/mpeg' },
+        'audio/mp3': { ext: 'mp3', contentType: 'audio/mpeg' },
+        'audio/webm': { ext: 'ogg', contentType: 'audio/ogg' },
+        'video/webm': { ext: 'ogg', contentType: 'audio/ogg' },
+      };
+
+      const matchedAudio = allowedAudioMimes[cleanMime];
+      if (!matchedAudio) {
+        return res.status(400).json({
+          success: false,
+          error: `Invalid audio format (${cleanMime}). Allowed: OGG, MP4/M4A, MP3, WEBM.`,
+        });
+      }
+
+      const base64Clean = String(audioBase64).replace(/^data:[^;]+(?:;codecs=[^;]+)?;base64,/, '');
+      const buffer = Buffer.from(base64Clean, 'base64');
+
+      if (buffer.byteLength < 100) {
+        return res.status(400).json({
+          success: false,
+          error: 'Voice recording is empty or too short.',
+        });
+      }
+
+      if (buffer.byteLength > 10 * 1024 * 1024) {
+        return res.status(400).json({
+          success: false,
+          error: 'Voice message exceeds the maximum 10MB file size limit.',
+        });
+      }
+
+      const filePath = `${orgId}/outbound/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${matchedAudio.ext}`;
+
+      const { error: uploadErr } = await supabase.storage
+        .from('chat-media')
+        .upload(filePath, buffer, { contentType: matchedAudio.contentType, upsert: false });
+
+      if (uploadErr) {
+        console.error('[SUPABASE AUDIO UPLOAD ERROR]:', uploadErr.message);
+        return res.status(500).json({
+          success: false,
+          error: `Voice upload failed: ${uploadErr.message}`,
+        });
+      }
+
+      const { data: publicData } = supabase.storage.from('chat-media').getPublicUrl(filePath);
+      uploadedAudioUrl = publicData?.publicUrl || null;
+
+      if (!uploadedAudioUrl) {
+        return res.status(500).json({
+          success: false,
+          error: 'Could not generate public URL for uploaded voice message.',
+        });
+      }
+    }
+
+    // 4. Rule 2: Count 1 message = 1 usage credit
     try {
       const usage = await checkAndIncrementMetaUsage(orgId, customerPhone);
       if (!usage.allowed) {
@@ -222,8 +297,12 @@ export const sendManualMessage = async (req, res) => {
       console.warn('[MANUAL SEND USAGE WARN]:', usageErr.message);
     }
 
-    // 5. Rule 2 & 4: Insert exactly ONE row into messages table (preserves order & history)
-    const displayContent = cleanText || '[Image]';
+    // 5. Rule 2 & 4: Insert ONE row into messages table using media_url & media_type
+    const mediaUrl = uploadedAudioUrl || uploadedImageUrl || null;
+    const mediaType = uploadedAudioUrl ? 'audio' : uploadedImageUrl ? 'image' : 'text';
+    const displayContent =
+      cleanText || (mediaType === 'audio' ? '[Voice message]' : mediaType === 'image' ? '[Image]' : '');
+
     let savedMessage = null;
 
     if (conversationId) {
@@ -235,6 +314,8 @@ export const sendManualMessage = async (req, res) => {
           sender: 'agent',
           content: displayContent,
           image_url: uploadedImageUrl,
+          media_url: mediaUrl,
+          media_type: mediaType,
           status: 'queued',
           created_at: new Date().toISOString(),
         })
@@ -244,10 +325,19 @@ export const sendManualMessage = async (req, res) => {
       if (dbError) throw dbError;
       savedMessage = insertedMsg;
 
+      const sidebarLastMessage =
+        mediaType === 'audio'
+          ? '🎤 Voice message'
+          : mediaType === 'image' && cleanText
+            ? `📷 ${cleanText}`
+            : mediaType === 'image'
+              ? '📷 [Image]'
+              : cleanText;
+
       await supabase
         .from('conversations')
         .update({
-          last_message: uploadedImageUrl && cleanText ? `📷 ${cleanText}` : uploadedImageUrl ? '📷 [Image]' : cleanText,
+          last_message: sidebarLastMessage,
           updated_at: new Date().toISOString(),
         })
         .eq('id', conversationId)
@@ -255,7 +345,32 @@ export const sendManualMessage = async (req, res) => {
     }
 
     // 6. Rule 3: Enqueue via BullMQ outboundWorker with senderType: 'human' (bypasses all Bot Pause guards)
-    if (uploadedImageUrl) {
+    if (uploadedAudioUrl) {
+      const audioPayload =
+        normalizedPlatform === 'whatsapp'
+          ? {
+              type: 'audio',
+              audio: { link: uploadedAudioUrl },
+            }
+          : {
+              attachment: {
+                type: 'audio',
+                payload: { url: uploadedAudioUrl, is_reusable: true },
+              },
+            };
+
+      await enqueueOutboundMessage({
+        platform: normalizedPlatform,
+        orgId,
+        integrationId: integration.id,
+        recipientId: customerPhone,
+        messagePayload: audioPayload,
+        messageId: savedMessage?.id || null,
+        conversationId: conversationId || null,
+        senderType: 'human',
+        priority: 1,
+      });
+    } else if (uploadedImageUrl) {
       const imagePayload =
         normalizedPlatform === 'whatsapp'
           ? {
@@ -284,8 +399,6 @@ export const sendManualMessage = async (req, res) => {
         priority: 1,
       });
 
-      // Messenger/Instagram do not support text caption inside image attachment payload;
-      // dispatch caption via queue without creating a 2nd DB row or 2nd credit charge
       if (cleanText && (normalizedPlatform === 'messenger' || normalizedPlatform === 'instagram')) {
         await enqueueOutboundMessage({
           platform: normalizedPlatform,

@@ -1,26 +1,32 @@
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
+import { decryptToken } from '../utils/tokenCrypto.js';
 
 class WhatsAppTemplateService {
     async getWabaCredentials(orgId) {
         const { data: integration, error } = await supabase
             .from('integrations')
-            .select('page_id, access_token')
+            .select('page_id, access_token, credentials')
             .eq('org_id', orgId)
             .eq('platform', 'whatsapp')
             .single();
 
-        if (error || !integration?.access_token) {
+        const raw =
+            integration?.access_token ||
+            integration?.credentials?.apiKey ||
+            integration?.credentials?.access_token;
+        const accessToken = raw ? decryptToken(raw) : null;
+
+        if (error || !accessToken) {
             throw new Error('Active WhatsApp integration not found for this workspace.');
         }
 
-       // Load dynamically from Railway / Environment Variables
-        const wabaId = process.env.META_WABA_ID;
+        // Load dynamically from Railway / Environment Variables (or credentials fallback)
+        const wabaId = process.env.META_WABA_ID || integration?.credentials?.wabaId;
         if (!wabaId) {
             throw new Error('META_WABA_ID is missing from environment variables.');
         }
 
-        const accessToken = integration.access_token;
         return { wabaId, accessToken };
     }
 

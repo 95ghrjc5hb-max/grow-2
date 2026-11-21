@@ -6,6 +6,7 @@ import { handleCustomerMessage } from '../services/aiAgentService.js';
 import { generateEmbedding, buildProductEmbeddingText } from '../services/ragService.js';
 import { checkAndIncrementShopifyUsage } from "../services/usageService.js";
 import * as shopifyService from "../services/shopifyService.js";
+import { encryptToken, decryptToken } from "../utils/tokenCrypto.js";
 // 1. BEGIN AUTH: Redirect to Shopify OAuth (User Logged In from Dashboard)
 export const beginShopifyAuth = async (req, res) => {
   try {
@@ -90,8 +91,8 @@ export const handleShopifyCallback = async (req, res) => {
       code
     });
     
-    let accessToken = tokenResponse.data.access_token;
-console.log('[shopifyController] Access Token acquired successfully:', accessToken);
+   let accessToken = tokenResponse.data.access_token;
+    console.log('[shopifyController] Access Token acquired successfully for shop:', cleanShopDomain);
 
     // Step D: Upsert into integrations table (Safe Check)
     const { data: existingInteg } = await supabase
@@ -105,7 +106,7 @@ console.log('[shopifyController] Access Token acquired successfully:', accessTok
       org_id: targetOrgId,
       platform: 'shopify',
       page_id: cleanShopDomain,
-      access_token: accessToken,
+      access_token: accessToken ? encryptToken(accessToken) : accessToken,
       is_connected: true,
       status: 'connected',
       updated_at: new Date().toISOString(),
@@ -552,10 +553,10 @@ export const createShopifyBillingSubscription = async (req, res) => {
       });
     }
 
-    // Fetch active Shopify credentials (Using only valid columns: page_id, access_token)
+   // Fetch active Shopify credentials
     const { data: integration, error } = await supabase
       .from("integrations")
-      .select("access_token, page_id")
+      .select("access_token, page_id, metadata")
       .eq("platform", "shopify")
       .eq("org_id", workspaceId)
       .maybeSingle();
@@ -573,7 +574,8 @@ export const createShopifyBillingSubscription = async (req, res) => {
 
     // Since shop domain is stored in page_id column based on your table
     const shopDomain = integration.page_id;
-    const accessToken = integration.access_token;
+    const raw = integration.access_token || integration.metadata?.access_token;
+    const accessToken = raw ? decryptToken(raw) : null;
 
 
     

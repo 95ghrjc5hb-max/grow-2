@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
+import { encryptToken, decryptToken } from '../utils/tokenCrypto.js';
 
 const GRAPH_API_URL = "https://graph.facebook.com/v18.0";
 
@@ -49,7 +50,7 @@ export const exchangeMetaCode = async (code, storeId) => {
         platform: 'meta',
         page_id: page.id,
         page_name: page.name,
-        access_token: page.access_token, // Permanent Page Token
+        access_token: page.access_token ? encryptToken(page.access_token) : page.access_token, // Permanent Page Token
         instagram_id: page.instagram_business_account?.id || null,
         is_active: true
       }, { onConflict: 'page_id' });
@@ -61,30 +62,34 @@ export const exchangeMetaCode = async (code, storeId) => {
     throw new Error('Failed to complete Meta authentication');
   }
 };
+
 // Send Message to Messenger or Instagram via Meta Graph API (Enterprise Hybrid Handler)
 export const sendMetaReply = async (pageAccessToken, pageId, recipientId, messageText) => {
-    try {
-        // Detect Standalone Instagram Token (starts with IG) vs Facebook Page Token (starts with EAA)
-        const isInstagramToken = pageAccessToken.startsWith('IG') || (pageAccessToken.length < 150 && !pageAccessToken.startsWith('EAA'));
-        const baseUrl = isInstagramToken ? 'https://graph.instagram.com/v21.0' : 'https://graph.facebook.com/v21.0';
+  try {
+    const token = pageAccessToken ? decryptToken(pageAccessToken) : pageAccessToken;
 
-        const url = `${baseUrl}/me/messages`;
-        const payload = {
-            recipient: { id: recipientId },
-            message: { text: messageText }
-        };
+    // Detect Standalone Instagram Token (starts with IG) vs Facebook Page Token (starts with EAA)
+    const isInstagramToken = Boolean(token) && (token.startsWith('IG') || (token.length < 150 && !token.startsWith('EAA')));
+    const baseUrl = isInstagramToken ? 'https://graph.instagram.com/v21.0' : 'https://graph.facebook.com/v21.0';
 
-        const response = await axios.post(url, payload, {
-            params: { access_token: pageAccessToken }
-        });
+    const url = `${baseUrl}/me/messages`;
+    const payload = {
+      recipient: { id: recipientId },
+      message: { text: messageText }
+    };
 
-        console.log('[META GRAPH API SUCCESS]:', response.data);
-        return response.data;
-    } catch (error) {
-        console.error('[META GRAPH API ERROR]:', error.response?.data || error.message);
-        throw error;
-    }
+    const response = await axios.post(url, payload, {
+      params: { access_token: token }
+    });
+
+    console.log('[META GRAPH API SUCCESS]:', response.data);
+    return response.data;
+  } catch (error) {
+    console.error('[META GRAPH API ERROR]:', error.response?.data || error.message);
+    throw error;
+  }
 };
+
 // Automatically subscribe Facebook Page & Instagram to Webhook events
 export const subscribeAppToPage = async (pageAccessToken, pageId) => {
   try {
@@ -94,7 +99,7 @@ export const subscribeAppToPage = async (pageAccessToken, pageId) => {
       {
         params: {
           subscribed_fields: 'messages,messaging_postbacks,message_reactions',
-          access_token: pageAccessToken
+          access_token: pageAccessToken ? decryptToken(pageAccessToken) : pageAccessToken
         }
       }
     );
@@ -103,6 +108,7 @@ export const subscribeAppToPage = async (pageAccessToken, pageId) => {
     console.error('[META SUBSCRIBED ERROR]:', error?.response?.data || error.message);
   }
 };
+
 // Send WhatsApp Message via Meta Cloud API
 export const sendWhatsAppReply = async (accessToken, phoneNumberId, recipientPhone, messageText) => {
   try {
@@ -121,7 +127,7 @@ export const sendWhatsAppReply = async (accessToken, phoneNumberId, recipientPho
 
     const response = await axios.post(url, payload, {
       headers: {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${accessToken ? decryptToken(accessToken) : accessToken}`,
         'Content-Type': 'application/json'
       }
     });

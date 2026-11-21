@@ -1,13 +1,13 @@
 import { Worker } from 'bullmq';
 import crypto from 'node:crypto';
-import { redisWorkerConnection } from '../config/queue.js';
 import { supabase } from '../config/supabase.js';
+import { decryptToken } from '../utils/tokenCrypto.js';
 import { enqueueOutboundMessage } from '../services/queueService.js';
 import { handleCustomerMessage, transcribeAudioWithGroq } from '../services/aiAgentService.js';
 import { checkAndIncrementMetaUsage } from '../services/usageService.js';
 import { getNotificationSettings } from '../services/settingsService.js';
 import { createShopifyOrder } from '../services/shopifyService.js';
-
+import { redisWorkerConnection } from '../config/queue.js';
 // --- Helper: Send Notification to Slack & Discord ---
 const sendAlertToChannels = async (orgId, eventType, textMessage) => {
   try {
@@ -40,8 +40,14 @@ const insertMessageSafe = async (payload) => {
   const { data, error } = await supabase.from('messages').insert(payload).select('id').single();
   if (!error) return data;
 
-  if (error.message && (error.message.includes('status') || error.message.includes('image_url'))) {
-    const { status, image_url, ...minimalPayload } = payload;
+  if (
+    error.message &&
+    (error.message.includes('status') ||
+      error.message.includes('image_url') ||
+      error.message.includes('media_url') ||
+      error.message.includes('media_type'))
+  ) {
+    const { status, image_url, media_url, media_type, ...minimalPayload } = payload;
     const retry = await supabase.from('messages').insert(minimalPayload).select('id').single();
     if (!retry.error) return retry.data;
     console.error('[MSG INSERT ERROR]', retry.error.message);
@@ -131,7 +137,8 @@ const syncOrderToShopify = async (orgId, orderData) => {
     }
 
     const creds = shopifyInt.credentials || {};
-    const accessToken = shopifyInt.access_token || creds.access_token || creds.accessToken;
+    const rawAccessToken = shopifyInt.access_token || creds.access_token || creds.accessToken;
+    const accessToken = rawAccessToken ? decryptToken(rawAccessToken) : null;
     const shopDomain =
       creds.shop_domain ||
       creds.shopDomain ||
@@ -149,7 +156,7 @@ const syncOrderToShopify = async (orgId, orderData) => {
 // --- Helper: Resolve WhatsApp Audio URL from Media ID in Background ---
 const resolveWhatsAppAudioUrl = async (orgId, integrationId, audioMediaId) => {
   try {
-    const { data: integration } = await supabase
+        const { data: integration } = await supabase
       .from('integrations')
       .select('access_token, credentials')
       .eq('org_id', orgId)
@@ -157,11 +164,13 @@ const resolveWhatsAppAudioUrl = async (orgId, integrationId, audioMediaId) => {
       .maybeSingle();
 
     const creds = integration?.credentials || {};
-    const token =
+    const rawToken =
       integration?.access_token ||
       creds.access_token ||
       creds.accessToken ||
+      creds.apiKey ||
       process.env.META_SYSTEM_USER_TOKEN;
+    const token = rawToken ? decryptToken(rawToken) : null;
 
     if (!token) return null;
 
@@ -182,7 +191,7 @@ const persistInboundImage = async (orgId, integrationId, platform, rawImageUrl) 
   if (String(rawImageUrl).includes('supabase.co/storage')) return rawImageUrl;
 
   try {
-    const { data: integration } = await supabase
+        const { data: integration } = await supabase
       .from('integrations')
       .select('access_token, credentials')
       .eq('org_id', orgId)
@@ -190,11 +199,13 @@ const persistInboundImage = async (orgId, integrationId, platform, rawImageUrl) 
       .maybeSingle();
 
     const creds = integration?.credentials || {};
-    const token =
+    const rawToken =
       integration?.access_token ||
       creds.access_token ||
       creds.accessToken ||
+      creds.apiKey ||
       process.env.META_SYSTEM_USER_TOKEN;
+    const token = rawToken ? decryptToken(rawToken) : null;
 
     let downloadUrl = rawImageUrl;
     const headers = {};
@@ -257,6 +268,91 @@ const persistInboundImage = async (orgId, integrationId, platform, rawImageUrl) 
   }
 };
 
+// --- Helper: Persist Incoming Customer Audio to Supabase Storage (Permanent Public URL, Max 10MB) ---
+const persistInboundAudio = async (orgId, integrationId, platform, rawAudioUrl, audioMediaId) => {
+  if (rawAudioUrl && String(rawAudioUrl).includes('supabase.co/storage')) return rawAudioUrl;
+
+  try {
+        const { data: integration } = await supabase
+      .from('integrations')
+      .select('access_token, credentials')
+      .eq('org_id', orgId)
+      .eq('id', integrationId)
+      .maybeSingle();
+
+    const creds = integration?.credentials || {};
+    const rawToken =
+      integration?.access_token ||
+      creds.access_token ||
+      creds.accessToken ||
+      creds.apiKey ||
+      process.env.META_SYSTEM_USER_TOKEN;
+    const token = rawToken ? decryptToken(rawToken) : null;
+
+    let downloadUrl = rawAudioUrl || null;
+    const headers = {};
+
+    if (platform === 'whatsapp') {
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const targetId = audioMediaId || (!String(rawAudioUrl || '').startsWith('http') ? rawAudioUrl : null);
+
+      if (!downloadUrl && targetId) {
+        if (!token) return null;
+        const mediaRes = await fetch(`https://graph.facebook.com/v21.0/${targetId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const mediaData = await mediaRes.json();
+        if (!mediaData?.url) return null;
+        downloadUrl = mediaData.url;
+      }
+    }
+
+    if (!downloadUrl || !String(downloadUrl).startsWith('http')) return null;
+
+    const res = await fetch(downloadUrl, { headers });
+    if (!res.ok) return String(rawAudioUrl || '').startsWith('http') ? rawAudioUrl : null;
+
+    const rawContentType = (res.headers.get('content-type') || 'audio/ogg').split(';')[0].trim().toLowerCase();
+    const arrayBuffer = await res.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
+    // Enforce 10MB limit (matches SQL bucket file_size_limit = 10485760)
+    if (buffer.byteLength > 10 * 1024 * 1024) {
+      console.warn('[INBOUND AUDIO WARN] Customer audio exceeds 10MB limit.');
+      return null;
+    }
+
+    let ext = 'ogg';
+    let contentType = 'audio/ogg';
+    if (rawContentType.includes('mpeg') || rawContentType.includes('mp3')) {
+      ext = 'mp3';
+      contentType = 'audio/mpeg';
+    } else if (rawContentType.includes('mp4') || rawContentType.includes('aac') || rawContentType.includes('m4a')) {
+      ext = 'm4a';
+      contentType = 'audio/mp4';
+    } else if (rawContentType.includes('webm')) {
+      ext = 'webm';
+      contentType = 'audio/webm';
+    }
+
+    const filePath = `${orgId}/inbound/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const { error: uploadErr } = await supabase.storage
+      .from('chat-media')
+      .upload(filePath, buffer, { contentType, upsert: false });
+
+    if (uploadErr) {
+      console.warn('[INBOUND AUDIO UPLOAD WARN]:', uploadErr.message);
+      return String(rawAudioUrl || '').startsWith('http') ? rawAudioUrl : null;
+    }
+
+    const { data: publicData } = supabase.storage.from('chat-media').getPublicUrl(filePath);
+    return publicData?.publicUrl || null;
+  } catch (err) {
+    console.warn('[INBOUND AUDIO PERSIST WARN]:', err.message);
+    return String(rawAudioUrl || '').startsWith('http') ? rawAudioUrl : null;
+  }
+};
+
 // ─── INBOUND WORKER ──────────────────────────────────────────────────────────
 
 export const inboundWorker = new Worker(
@@ -291,67 +387,100 @@ export const inboundWorker = new Worker(
     }
 
     let finalMessageText = messageText || '';
-    let resolvedAudioUrl = audioUrl || null;
+    const hasIncomingAudio = Boolean(audioUrl || audioMediaId);
 
-    // 2. Resolve Audio Media ID (for WhatsApp voice notes) & Transcribe with Groq
-    const isVoicePlaceholder = !finalMessageText || finalMessageText === '[Voice message]';
-    if (!resolvedAudioUrl && audioMediaId && isVoicePlaceholder) {
-      resolvedAudioUrl = await resolveWhatsAppAudioUrl(orgId, integrationId, audioMediaId);
-    }
-
-    if (resolvedAudioUrl && isVoicePlaceholder) {
-      try {
-        const transcribed = await transcribeAudioWithGroq(resolvedAudioUrl);
-        if (transcribed) finalMessageText = transcribed;
-      } catch (err) {
-        console.error('[AUDIO TRANSCRIBE ERROR]:', err.message);
-      }
-    }
-
-    if (!finalMessageText && !imageUrl) {
+    if (!finalMessageText && !imageUrl && !hasIncomingAudio) {
       console.log(`[INBOUND WORKER] Empty message content for job ${job.id}, skipping.`);
       return { status: 'skipped', reason: 'empty_content' };
     }
 
-    // 3. Get or Create Conversation Thread
+    // 2. Persist Incoming Media (Audio or Image) to Supabase Storage FIRST so Inbox never blocks
+    const persistedAudioUrl = hasIncomingAudio
+      ? await persistInboundAudio(orgId, integrationId, platform, audioUrl, audioMediaId)
+      : null;
+
+    const persistedImageUrl = imageUrl
+      ? await persistInboundImage(orgId, integrationId, platform, imageUrl)
+      : null;
+
+    const mediaUrl = persistedAudioUrl || persistedImageUrl || null;
+    const mediaType = persistedAudioUrl ? 'audio' : persistedImageUrl ? 'image' : 'text';
+    const initialDisplayContent =
+      finalMessageText || (mediaType === 'audio' ? '[Voice message]' : mediaType === 'image' ? '[Image]' : '');
+
+    // 3. Get or Create Conversation Thread Immediately
     const conv = await getOrCreateConversation(
       orgId,
       platform,
       senderId,
       customerName || senderId,
-      finalMessageText || '[Image]'
+      mediaType === 'audio'
+        ? '🎤 Voice message'
+        : mediaType === 'image'
+          ? `📷 ${finalMessageText || '[Image]'}`
+          : initialDisplayContent
     );
 
     if (!conv) {
       throw new Error('Failed to get or create conversation');
     }
 
-    // 4. Persist Incoming Customer Image (if any) & Save Incoming Customer Message
-    const persistedImageUrl = imageUrl
-      ? await persistInboundImage(orgId, integrationId, platform, imageUrl)
-      : null;
-
-    await insertMessageSafe({
+    // 4. Save Incoming Customer Message Immediately (with media_url & media_type)
+    const savedCustomerMsg = await insertMessageSafe({
       conversation_id: conv.id,
       org_id: orgId,
       sender: 'customer',
-      content: finalMessageText || '[Image]',
+      content: initialDisplayContent,
       platform_message_id: platformMessageId || null,
       image_url: persistedImageUrl,
+      media_url: mediaUrl,
+      media_type: mediaType,
       status: 'received',
       created_at: new Date().toISOString(),
     });
-   // 5A. Overall Store Pause Guard: Check bot_configs.is_active BEFORE products fetch & BEFORE usage check
+
+    // 5. Fetch bot_configs ONCE (for Store Pause Guard AND bot_language for transcription)
     const { data: botConfig } = await supabase
       .from('bot_configs')
-      .select('is_active')
+      .select('is_active, bot_language')
       .eq('org_id', orgId)
       .limit(1)
       .maybeSingle();
 
+    const botLanguage = botConfig?.bot_language || 'auto';
+
+    // 6. Non-blocking Transcription (runs AFTER message is saved in DB; updates transcript if available)
+    const isVoicePlaceholder = !finalMessageText || finalMessageText === '[Voice message]';
+    if (persistedAudioUrl && isVoicePlaceholder) {
+      try {
+        const transcribed = await transcribeAudioWithGroq(
+          persistedAudioUrl,
+          botLanguage === 'auto' ? null : botLanguage
+        );
+        if (transcribed && transcribed.trim()) {
+          finalMessageText = transcribed.trim();
+          if (savedCustomerMsg?.id) {
+            await supabase
+              .from('messages')
+              .update({ content: finalMessageText })
+              .eq('id', savedCustomerMsg.id);
+          }
+        }
+      } catch (err) {
+        console.error('[AUDIO TRANSCRIBE ERROR]:', err.message);
+      }
+    }
+
+    // 7A. Overall Store Pause Guard
     if (botConfig && botConfig.is_active === false) {
       console.log(`[OVERALL PAUSE] Store AI is OFF (bot_configs.is_active=false) for org ${orgId}. Skipping bot reply.`);
       return { status: 'skipped', reason: 'overall_store_paused' };
+    }
+
+    // 7B. Single Customer Pause Guard
+    if (conv.ai_active === false) {
+      console.log(`[AI PAUSED] Bot is paused by human agent for conversation ${conv.id}. Skipping bot reply.`);
+      return { status: 'skipped', reason: 'human_takeover_active' };
     }
 
     // 5B. Single Customer Pause Guard: Do not run AI if paused for this conversation

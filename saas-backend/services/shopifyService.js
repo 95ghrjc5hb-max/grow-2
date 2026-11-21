@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
+import { encryptToken, decryptToken } from '../utils/tokenCrypto.js';
 
 // 1. Exchange Shopify OAuth Code for Permanent Access Token
 export const handleShopifyOAuthExchange = async (shop, code, orgId) => {
@@ -18,7 +19,7 @@ export const handleShopifyOAuthExchange = async (shop, code, orgId) => {
       platform: 'shopify',
       metadata: {
         shop_domain: shop,
-        access_token: accessToken
+        access_token: accessToken ? encryptToken(accessToken) : accessToken
       },
       status: 'connected',
       updated_at: new Date().toISOString()
@@ -34,9 +35,9 @@ export const handleShopifyOAuthExchange = async (shop, code, orgId) => {
 // 2. Sync Products from Shopify directly into GROW Inventory Table
 export const getShopifyProducts = async (shopDomain, accessToken, orgId) => {
   try {
-   axios.get(`https://${shopDomain}/admin/api/2026-07/products.json?limit=250`, {
+    const response = await axios.get(`https://${shopDomain}/admin/api/2026-07/products.json?limit=250`, {
       headers: {
-        'X-Shopify-Access-Token': accessToken,
+        'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken,
         'Content-Type': 'application/json'
       }
     });
@@ -50,15 +51,15 @@ export const getShopifyProducts = async (shopDomain, accessToken, orgId) => {
       const cleanDescription = (p.body_html || '').replace(/<[^>]*>?/gm, '').trim();
 
       const productPayload = {
-            org_id: orgId,
-            name: p.title,
-            price: parseFloat(primaryVariant.price || 0),
-            stock_status: primaryVariant.inventory_quantity > 0 ? 'in_stock' : 'out_of_stock',
-            description: cleanDescription || p.title,
-            image_url: primaryImage,
-            shopify_product_id: String(p.id),
-            updated_at: new Date().toISOString()
-        };
+        org_id: orgId,
+        name: p.title,
+        price: parseFloat(primaryVariant.price || 0),
+        stock_status: primaryVariant.inventory_quantity > 0 ? 'in_stock' : 'out_of_stock',
+        description: cleanDescription || p.title,
+        image_url: primaryImage,
+        shopify_product_id: String(p.id),
+        updated_at: new Date().toISOString()
+      };
 
       // Direct Upsert into GROW Products Inventory
       const { data, error } = await supabase
@@ -114,11 +115,11 @@ export const createShopifyOrder = async (shopDomain, accessToken, orderData) => 
     };
 
     const response = await axios.post(
-     `https://${shopDomain}/admin/api/2026-07/orders.json`,
+      `https://${shopDomain}/admin/api/2026-07/orders.json`,
       payload,
       {
         headers: {
-          'X-Shopify-Access-Token': accessToken,
+          'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken,
           'Content-Type': 'application/json'
         }
       }
@@ -130,6 +131,7 @@ export const createShopifyOrder = async (shopDomain, accessToken, orderData) => 
     return null; // Won't crash whole backend if shopify sync fails
   }
 };
+
 // 4. Create Recurring App Subscription via GraphQL
 export const createShopifySubscription = async (shopDomain, accessToken, planName, price, returnUrl) => {
   const query = `
@@ -166,7 +168,7 @@ export const createShopifySubscription = async (shopDomain, accessToken, planNam
     name: planName,
     returnUrl: returnUrl,
     price: Number(price).toFixed(2),
-    test: true // Live পেমেন্টের সময় false করবেন
+    test: true // Live পেমেন্টের সময় false করবেন
   };
 
   const response = await axios.post(
@@ -175,7 +177,7 @@ export const createShopifySubscription = async (shopDomain, accessToken, planNam
     {
       headers: {
         'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': accessToken
+        'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken
       }
     }
   );

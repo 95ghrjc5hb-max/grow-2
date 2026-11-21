@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
+import { encryptToken } from '../utils/tokenCrypto.js';
 
 const GRAPH_API_URL = 'https://graph.facebook.com/v18.0';
 // Helper function to safely fetch the real org_id
@@ -40,12 +41,24 @@ export const getIntegrations = async (req, res) => {
 
     if (error) throw error;
 
-    return res.status(200).json({
-      success: true,
-      data: integrations || [],
-      integrations: integrations || []
+    // Never send raw or encrypted access_token/apiKey to frontend
+    const safeIntegrations = (integrations || []).map(({ access_token, credentials, ...rest }) => {
+      const safeCredentials = credentials ? { ...credentials } : {};
+      delete safeCredentials.apiKey;
+      delete safeCredentials.access_token;
+      delete safeCredentials.accessToken;
+      return {
+        ...rest,
+        is_connected: Boolean(rest.is_connected || rest.status === 'connected' || access_token),
+        credentials: safeCredentials
+      };
     });
 
+    return res.status(200).json({
+      success: true,
+      data: safeIntegrations,
+      integrations: safeIntegrations
+    });
   } catch (error) {
     console.error('[GET INTEGRATIONS ERROR]:', error.message);
     return res.status(500).json({
@@ -150,7 +163,7 @@ export const connectWhatsAppOAuth = async (req, res) => {
         org_id: orgId,
         platform: 'whatsapp',
         page_id: phoneNumberId, // স্ট্রিক্ট ওয়েববুক হুবহু এই আইডি খুঁজবে
-        access_token: userAccessToken,
+        access_token: encryptToken(userAccessToken),
         status: 'connected',
         is_connected: true,
         credentials: {
@@ -166,7 +179,17 @@ export const connectWhatsAppOAuth = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'WhatsApp Business connected and activated successfully!',
-      data
+      data: {
+        platform: 'whatsapp',
+        page_id: phoneNumberId,
+        status: 'connected',
+        is_connected: true,
+        credentials: {
+          wabaId,
+          phoneNumberId: phoneData?.id,
+          displayPhoneNumber: phoneData?.display_phone_number
+        }
+      }
     });
   } catch (error) {
     console.error('[WHATSAPP OAUTH ERROR]:', error.response?.data || error.message);
@@ -193,7 +216,7 @@ const { phoneNumber, apiKey, phoneNumberId } = req.body;
         page_id: phoneNumberId || phoneNumber, // এটি নিশ্চিত করে incoming webhook সরাসরি tenant-কে চিনবে
         status: 'connected',
         is_connected: true,
-        credentials: { phoneNumber, apiKey },
+        credentials: { phoneNumber, apiKey: apiKey ? encryptToken(apiKey) : undefined },
         updated_at: new Date()
       }, { onConflict: 'org_id, platform' });
 
@@ -202,7 +225,13 @@ const { phoneNumber, apiKey, phoneNumberId } = req.body;
     return res.status(200).json({
       success: true,
       message: 'WhatsApp connected successfully!',
-      data
+      data: {
+        platform: 'whatsapp',
+        page_id: phoneNumberId || phoneNumber,
+        status: 'connected',
+        is_connected: true,
+        credentials: { phoneNumber }
+      }
     });
   } catch (error) {
     console.error('[WHATSAPP CONNECT ERROR]:', error.message);
