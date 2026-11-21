@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { MessageCircle, Instagram, Phone, Send, Pause, Play, User, Tag, Search, RefreshCw, ShoppingBag, ArrowLeft, ImagePlus, X } from "lucide-react";
+import { MessageCircle, Instagram, Phone, Send, Pause, Play, User, Tag, Search, RefreshCw, ShoppingBag, ArrowLeft, ImagePlus, X, Mic, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import ChannelIcon from "@/components/shared/ChannelIcon";
@@ -27,6 +27,12 @@ export default function UnifiedInbox() {
   const [storeAiActive, setStoreAiActive] = useState(true);
   const [selectedImage, setSelectedImage] = useState(null);
   const [lightboxImage, setLightboxImage] = useState(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [recordedAudio, setRecordedAudio] = useState(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordTimerRef = useRef(null);
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
   
@@ -167,6 +173,43 @@ export default function UnifiedInbox() {
                 return conv;
             })
         );
+      }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "messages",
+        },
+        (payload) => {
+          const updatedMsg = payload.new;
+          if (!updatedMsg?.id) return;
+
+          setSelectedConv((prevSelected) => {
+            if (!prevSelected) return prevSelected;
+            const targetId = prevSelected.id || prevSelected._id;
+            if (updatedMsg.conversation_id !== targetId) return prevSelected;
+            return {
+              ...prevSelected,
+              messages: (prevSelected.messages || []).map((m) =>
+                m.id === updatedMsg.id ? { ...m, ...updatedMsg } : m
+              ),
+            };
+          });
+
+          setConversations((prevConvs) =>
+            prevConvs.map((conv) => {
+              const convId = conv.id || conv._id;
+              if (convId !== updatedMsg.conversation_id) return conv;
+              return {
+                ...conv,
+                messages: (conv.messages || []).map((m) =>
+                  m.id === updatedMsg.id ? { ...m, ...updatedMsg } : m
+                ),
+              };
+            })
+          );
         }
       )
       .subscribe();
@@ -210,6 +253,7 @@ export default function UnifiedInbox() {
 
     const reader = new FileReader();
     reader.onload = () => {
+      setRecordedAudio(null);
       setSelectedImage({
         base64: reader.result,
         mimeType: file.type.toLowerCase(),
@@ -221,10 +265,118 @@ export default function UnifiedInbox() {
     e.target.value = "";
   };
 
-  // Outbound Send Handler (Text / Image / Image + Caption) with Optimistic UI & Rollback
+  // Format recording timer (mm:ss)
+  const formatDuration = (secs) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${s < 10 ? "0" : ""}${s}`;
+  };
+
+  // Start Voice Recording (prefers OGG/Opus or MP4/AAC for WhatsApp & iOS compatibility)
+  const startRecording = async () => {
+    if (sending || isRecording) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredMimes = [
+        "audio/ogg;codecs=opus",
+        "audio/mp4",
+        "audio/webm;codecs=opus",
+        "audio/webm",
+      ];
+      const supportedMime =
+        preferredMimes.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || "";
+
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+
+        if (audioChunksRef.current.length === 0) {
+          setIsRecording(false);
+          setRecordingSeconds(0);
+          return;
+        }
+
+        const rawMime = (recorder.mimeType || supportedMime || "audio/ogg")
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        const blob = new Blob(audioChunksRef.current, { type: rawMime });
+
+        if (blob.size > 10 * 1024 * 1024) {
+          alert("Voice recording exceeds the 10MB limit.");
+          setIsRecording(false);
+          setRecordingSeconds(0);
+          return;
+        }
+
+        const previewUrl = URL.createObjectURL(blob);
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          setSelectedImage(null);
+          setRecordedAudio({
+            base64: reader.result,
+            mimeType: rawMime,
+            previewUrl,
+          });
+          setIsRecording(false);
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => {
+          if (prev >= 120) {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+              mediaRecorderRef.current.stop();
+            }
+            return prev;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    } catch (err) {
+      console.error("Microphone access error:", err);
+      alert("Could not access microphone. Please allow microphone permission in your browser.");
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const cancelRecording = () => {
+    audioChunksRef.current = [];
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      mediaRecorderRef.current.stop();
+    }
+    if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+    setIsRecording(false);
+    setRecordingSeconds(0);
+    setRecordedAudio(null);
+  };
+
+  // Outbound Send Handler (Text / Image / Voice Audio) with Optimistic UI & Rollback
   const handleSend = async () => {
     const trimmedText = newMessage.trim();
-    if ((!trimmedText && !selectedImage) || !selectedConv || sending) return;
+    if ((!trimmedText && !selectedImage && !recordedAudio) || !selectedConv || sending) return;
 
     if (trimmedText.length > 1024) {
       alert("Caption/message cannot exceed 1024 characters (WhatsApp limit).");
@@ -233,22 +385,35 @@ export default function UnifiedInbox() {
 
     const currentText = trimmedText;
     const currentImage = selectedImage;
+    const currentAudio = recordedAudio;
 
     setNewMessage("");
     setSelectedImage(null);
+    setRecordedAudio(null);
     setSending(true);
 
     const targetId = selectedConv.id || selectedConv._id;
     const previousConversations = [...conversations];
     const previousSelectedConv = { ...selectedConv };
 
-    const displayContent = currentText || "[Image]";
+    const mediaType = currentAudio ? "audio" : currentImage ? "image" : "text";
+    const mediaUrl = currentAudio
+      ? currentAudio.previewUrl
+      : currentImage
+        ? currentImage.previewUrl
+        : null;
+
+    const displayContent =
+      currentText || (mediaType === "audio" ? "[Voice message]" : mediaType === "image" ? "[Image]" : "");
+
     const sidebarLastMsg =
-      currentImage && currentText
-        ? `📷 ${currentText}`
-        : currentImage
-          ? "📷 [Image]"
-          : currentText;
+      mediaType === "audio"
+        ? "🎤 Voice message"
+        : mediaType === "image" && currentText
+          ? `📷 ${currentText}`
+          : mediaType === "image"
+            ? "📷 [Image]"
+            : currentText;
 
     const updatedMessages = [
       ...(selectedConv.messages || []),
@@ -256,6 +421,8 @@ export default function UnifiedInbox() {
         sender: "agent",
         content: displayContent,
         image_url: currentImage ? currentImage.previewUrl : null,
+        media_url: mediaUrl,
+        media_type: mediaType,
         created_at: new Date().toISOString(),
       },
     ];
@@ -283,6 +450,8 @@ export default function UnifiedInbox() {
           platform: selectedConv.channel,
           imageBase64: currentImage ? currentImage.base64 : null,
           imageMimeType: currentImage ? currentImage.mimeType : null,
+          audioBase64: currentAudio ? currentAudio.base64 : null,
+          audioMimeType: currentAudio ? currentAudio.mimeType : null,
         }),
       });
 
@@ -293,7 +462,7 @@ export default function UnifiedInbox() {
         throw new Error(responseData.error || "Failed to send message");
       }
 
-      // Sync saved message (with permanent Supabase image_url) into state if Realtime hasn't arrived yet
+      // Sync saved message (with permanent Supabase media_url) into state if Realtime hasn't arrived yet
       if (responseData.data?.id) {
         const savedMsg = responseData.data;
         setSelectedConv((prev) => {
@@ -318,11 +487,14 @@ export default function UnifiedInbox() {
       setConversations(previousConversations);
       setNewMessage(currentText);
       setSelectedImage(currentImage);
+      setRecordedAudio(currentAudio);
       alert(err.message || "Failed to send message. Please try again.");
     } finally {
       setSending(false);
     }
   };
+
+   
     // Toggle AI Active state with Optimistic UI & Rollback
     const toggleAI = async () => {
       if (!selectedConv) return;
@@ -551,18 +723,30 @@ export default function UnifiedInbox() {
           </div>
         </div>
 
-             <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-4">
+         <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-4">
                 {!selectedConv.messages || selectedConv.messages.length === 0 ? (
                   <p className="text-center text-sm text-slate-500 py-12">No messages yet</p>
                 ) : (
                   selectedConv.messages.map((msg, i) => {
                     const textBody = msg.message || msg.text || msg.content || msg.message_body || "";
-                    const showText = textBody && !(msg.image_url && textBody.trim() === "[Image]");
+                    const isAudioMsg =
+                      msg.media_type === "audio" ||
+                      (!msg.image_url &&
+                        msg.media_url &&
+                        /\.(ogg|opus|mp3|m4a|mp4|wav|webm)(\?|$)/i.test(msg.media_url));
+                    const audioSrc = isAudioMsg ? msg.media_url : null;
+                    const imageSrc =
+                      msg.image_url || (msg.media_type === "image" ? msg.media_url : null);
+
+                    const showText =
+                      textBody &&
+                      !(imageSrc && textBody.trim() === "[Image]") &&
+                      !(audioSrc && textBody.trim() === "[Voice message]");
 
                     return (
                       <div key={msg.id || i} className={`flex ${msg.sender === "customer" ? "justify-start" : "justify-end"}`}>
                         <div
-                          className={`max-w-[78%] md:max-w-[70%] px-3.5 py-2.5 rounded-2xl text-sm ${
+                          className={`max-w-[82%] md:max-w-[70%] px-3.5 py-2.5 rounded-2xl text-sm ${
                             msg.sender === "customer"
                               ? "bg-white/[0.08] text-slate-200 rounded-bl-none"
                               : msg.sender === "bot"
@@ -578,20 +762,33 @@ export default function UnifiedInbox() {
                                 : "Agent"}
                           </p>
 
-                          {msg.image_url && (
+                          {imageSrc && (
                             <div className="mb-1.5 overflow-hidden rounded-xl border border-white/10 bg-black/20">
                               <img
-                                src={msg.image_url}
+                                src={imageSrc}
                                 alt="Chat attachment"
-                                onClick={() => setLightboxImage(msg.image_url)}
+                                onClick={() => setLightboxImage(imageSrc)}
                                 className="max-h-64 w-auto max-w-full object-cover rounded-xl cursor-zoom-in hover:opacity-95 transition-opacity"
                                 loading="lazy"
                               />
                             </div>
                           )}
 
+                          {audioSrc && (
+                            <div className="my-1">
+                              <audio
+                                controls
+                                preload="metadata"
+                                src={audioSrc}
+                                className="h-9 w-56 sm:w-64 max-w-full rounded-lg"
+                              />
+                            </div>
+                          )}
+
                           {showText && (
-                            <p className="whitespace-pre-wrap break-words">{textBody}</p>
+                            <p className={`whitespace-pre-wrap break-words ${audioSrc ? "text-xs opacity-80 mt-1 italic" : ""}`}>
+                              {textBody}
+                            </p>
                           )}
                         </div>
                       </div>
@@ -616,7 +813,7 @@ export default function UnifiedInbox() {
                   <Button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={sending}
+                    disabled={sending || isRecording || Boolean(recordedAudio)}
                     variant="outline"
                     size="icon"
                     className="bg-white/5 border-white/10 text-slate-300 hover:text-teal-400 hover:border-teal-500/40 hover:bg-teal-500/10 shrink-0"
@@ -625,7 +822,7 @@ export default function UnifiedInbox() {
                     <ImagePlus className="w-4 h-4" />
                   </Button>
 
-                  {/* Inline Compact Image Thumbnail Chip (same row, left of input) */}
+                  {/* Inline Compact Image Thumbnail Chip */}
                   {selectedImage && (
                     <div className="relative shrink-0 w-10 h-10 rounded-lg overflow-hidden border border-teal-500/40 bg-black/40 group">
                       <img
@@ -644,20 +841,86 @@ export default function UnifiedInbox() {
                     </div>
                   )}
 
-                  <Input
-                    value={newMessage}
-                    onChange={(e) => setNewMessage(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleSend()}
-                    maxLength={1024}
-                    placeholder={selectedImage ? "Add a caption (optional)..." : "Type a reply..."}
-                    disabled={sending}
-                    style={{ fontSize: "20px" }}
-                    className="bg-white/5 border-white/10 text-white focus-visible:ring-teal-500 text-base flex-1"
-                  />
+                  {/* Active Voice Recording Bar OR Recorded Audio Preview OR Text Input */}
+                  {isRecording ? (
+                    <div className="flex-1 flex items-center justify-between px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300">
+                      <div className="flex items-center gap-2">
+                        <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                        <span className="text-xs font-semibold tracking-wider">
+                          Recording {formatDuration(recordingSeconds)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          onClick={cancelRecording}
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs text-slate-300 hover:text-rose-400"
+                          title="Cancel recording"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                        <Button
+                          type="button"
+                          onClick={stopRecording}
+                          size="sm"
+                          className="h-7 px-2.5 text-xs bg-rose-500 hover:bg-rose-600 text-white gap-1"
+                          title="Stop recording"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                          <span>Done</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ) : recordedAudio ? (
+                    <div className="flex-1 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-teal-500/10 border border-teal-500/30">
+                      <audio
+                        controls
+                        src={recordedAudio.previewUrl}
+                        className="h-8 flex-1 max-w-full"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setRecordedAudio(null)}
+                        className="p-1.5 rounded-md text-slate-400 hover:text-rose-400 hover:bg-white/5 shrink-0"
+                        title="Discard voice recording"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <Input
+                      value={newMessage}
+                      onChange={(e) => setNewMessage(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleSend()}
+                      maxLength={1024}
+                      placeholder={selectedImage ? "Add a caption (optional)..." : "Type a reply..."}
+                      disabled={sending}
+                      style={{ fontSize: "20px" }}
+                      className="bg-white/5 border-white/10 text-white focus-visible:ring-teal-500 text-base flex-1"
+                    />
+                  )}
 
+                  {/* Microphone Button (shown when no text/image/audio is queued yet) */}
+                  {!newMessage.trim() && !selectedImage && !recordedAudio && !isRecording && (
+                    <Button
+                      type="button"
+                      onClick={startRecording}
+                      disabled={sending}
+                      variant="outline"
+                      size="icon"
+                      className="bg-white/5 border-white/10 text-slate-300 hover:text-teal-400 hover:border-teal-500/40 hover:bg-teal-500/10 shrink-0"
+                      title="Record voice message"
+                    >
+                      <Mic className="w-4 h-4" />
+                    </Button>
+                  )}
+
+                  {/* Send Button */}
                   <Button
                     onClick={handleSend}
-                    disabled={sending || (!newMessage.trim() && !selectedImage)}
+                    disabled={sending || isRecording || (!newMessage.trim() && !selectedImage && !recordedAudio)}
                     size="icon"
                     className="bg-teal-500 hover:bg-teal-600 text-black shrink-0 font-medium"
                   >
