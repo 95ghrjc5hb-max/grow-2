@@ -2,47 +2,112 @@ import axios from 'axios';
 import { supabase } from '../config/supabase.js';
 import { encryptToken, decryptToken } from '../utils/tokenCrypto.js';
 
+const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-07';
+const SHOPIFY_DOMAIN_REGEX = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i;
+const SHOPIFY_TIMEOUT_MS = 15000;
+
+export function normalizeShopifyDomain(rawShop) {
+  if (!rawShop || typeof rawShop !== 'string') return null;
+  let clean = rawShop
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
+  if (!clean.includes('.')) {
+    clean = `${clean}.myshopify.com`;
+  }
+  return SHOPIFY_DOMAIN_REGEX.test(clean) ? clean : null;
+}
+
+function assertValidShopDomain(rawShop) {
+  const cleanShop = normalizeShopifyDomain(rawShop);
+  if (!cleanShop) {
+    throw new Error('Invalid Shopify store domain.');
+  }
+  return cleanShop;
+}
+
+function resolvePlainToken(accessToken) {
+  if (!accessToken || typeof accessToken !== 'string') {
+    throw new Error('Shopify access token is missing.');
+  }
+  return decryptToken(accessToken);
+}
+
 // 1. Exchange Shopify OAuth Code for Permanent Access Token
 export const handleShopifyOAuthExchange = async (shop, code, orgId) => {
   try {
-    const response = await axios.post(`https://${shop}/admin/oauth/access_token`, {
-      client_id: process.env.SHOPIFY_API_KEY,
-      client_secret: process.env.SHOPIFY_API_SECRET,
-      code
-    });
+    const cleanShop = assertValidShopDomain(shop);
+    const clientId = process.env.SHOPIFY_CLIENT_ID || process.env.SHOPIFY_API_KEY;
+    const clientSecret = process.env.SHOPIFY_CLIENT_SECRET || process.env.SHOPIFY_API_SECRET;
 
-    const accessToken = response.data.access_token;
+    if (!clientId || !clientSecret) {
+      throw new Error('Shopify app credentials are missing on server.');
+    }
 
-    // Save Shopify integration to Supabase using uniform org_id
-    await supabase.from('integrations').upsert({
+    const response = await axios.post(
+      `https://${cleanShop}/admin/oauth/access_token`,
+      {
+        client_id: clientId,
+        client_secret: clientSecret,
+        code
+      },
+      { timeout: SHOPIFY_TIMEOUT_MS }
+    );
+
+    const accessToken = response.data?.access_token;
+    if (!accessToken) {
+      throw new Error('Shopify did not return an access token.');
+    }
+
+    const { data: existingInteg } = await supabase
+      .from('integrations')
+      .select('id')
+      .eq('org_id', orgId)
+      .eq('platform', 'shopify')
+      .maybeSingle();
+
+    const payload = {
       org_id: orgId,
       platform: 'shopify',
-      metadata: {
-        shop_domain: shop,
-        access_token: accessToken ? encryptToken(accessToken) : accessToken
-      },
+      page_id: cleanShop,
+      access_token: encryptToken(accessToken),
+      is_connected: true,
       status: 'connected',
       updated_at: new Date().toISOString()
-    }, { onConflict: 'org_id, platform' });
+    };
 
-    return { success: true, shop };
+    const { error } = existingInteg
+      ? await supabase.from('integrations').update(payload).eq('id', existingInteg.id)
+      : await supabase.from('integrations').insert(payload);
+
+    if (error) throw error;
+
+    return { success: true, shop: cleanShop };
   } catch (error) {
     console.error('[SHOPIFY OAUTH ERROR]:', error.response?.data || error.message);
-    throw new Error('Failed to exchange Shopify access token');
+    throw new Error('Failed to exchange Shopify access token.');
   }
 };
 
 // 2. Sync Products from Shopify directly into GROW Inventory Table
 export const getShopifyProducts = async (shopDomain, accessToken, orgId) => {
   try {
-    const response = await axios.get(`https://${shopDomain}/admin/api/2026-07/products.json?limit=250`, {
-      headers: {
-        'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken,
-        'Content-Type': 'application/json'
-      }
-    });
+    const cleanShop = assertValidShopDomain(shopDomain);
+    const plainToken = resolvePlainToken(accessToken);
 
-    const rawProducts = response.data.products || [];
+    const response = await axios.get(
+      `https://${cleanShop}/admin/api/${SHOPIFY_API_VERSION}/products.json?limit=250`,
+      {
+        headers: {
+          'X-Shopify-Access-Token': plainToken,
+          'Content-Type': 'application/json'
+        },
+        timeout: SHOPIFY_TIMEOUT_MS
+      }
+    );
+
+    const rawProducts = response.data?.products || [];
     const savedProducts = [];
 
     for (const p of rawProducts) {
@@ -54,14 +119,13 @@ export const getShopifyProducts = async (shopDomain, accessToken, orgId) => {
         org_id: orgId,
         name: p.title,
         price: parseFloat(primaryVariant.price || 0),
-        stock_status: primaryVariant.inventory_quantity > 0 ? 'in_stock' : 'out_of_stock',
+        stock_status: (primaryVariant.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
         description: cleanDescription || p.title,
         image_url: primaryImage,
         shopify_product_id: String(p.id),
         updated_at: new Date().toISOString()
       };
 
-      // Direct Upsert into GROW Products Inventory
       const { data, error } = await supabase
         .from('products')
         .upsert(productPayload, { onConflict: 'org_id, shopify_product_id' })
@@ -83,21 +147,25 @@ export const getShopifyProducts = async (shopDomain, accessToken, orgId) => {
 // 3. Create Draft/Confirmed Order safely in Shopify Store
 export const createShopifyOrder = async (shopDomain, accessToken, orderData) => {
   try {
-    // 🛡️ Array / String Parsing Guardrail: prevents .map() crashes
+    const cleanShop = assertValidShopDomain(shopDomain);
+    const plainToken = resolvePlainToken(accessToken);
+
     let lineItems = [];
 
     if (Array.isArray(orderData.products)) {
-      lineItems = orderData.products.map(p => ({
+      lineItems = orderData.products.map((p) => ({
         title: p.name || p.title || 'Custom Product',
         quantity: parseInt(p.quantity, 10) || 1,
         price: String(p.price || orderData.totalPrice || '0.00')
       }));
     } else {
-      lineItems = [{
-        title: typeof orderData.products === 'string' ? orderData.products : 'AI Chat Order',
-        quantity: parseInt(orderData.product_quantity, 10) || 1,
-        price: String(orderData.totalPrice || orderData.total_amount || '0.00')
-      }];
+      lineItems = [
+        {
+          title: typeof orderData.products === 'string' ? orderData.products : 'AI Chat Order',
+          quantity: parseInt(orderData.product_quantity, 10) || 1,
+          price: String(orderData.totalPrice || orderData.total_amount || '0.00')
+        }
+      ];
     }
 
     const payload = {
@@ -115,25 +183,36 @@ export const createShopifyOrder = async (shopDomain, accessToken, orderData) => 
     };
 
     const response = await axios.post(
-      `https://${shopDomain}/admin/api/2026-07/orders.json`,
+      `https://${cleanShop}/admin/api/${SHOPIFY_API_VERSION}/orders.json`,
       payload,
       {
         headers: {
-          'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken,
+          'X-Shopify-Access-Token': plainToken,
           'Content-Type': 'application/json'
-        }
+        },
+        timeout: SHOPIFY_TIMEOUT_MS
       }
     );
 
-    return response.data.order;
+    return response.data?.order || null;
   } catch (error) {
     console.error('[SHOPIFY CREATE ORDER ERROR]:', error.response?.data || error.message);
-    return null; // Won't crash whole backend if shopify sync fails
+    return null;
   }
 };
 
 // 4. Create Recurring App Subscription via GraphQL
-export const createShopifySubscription = async (shopDomain, accessToken, planName, price, returnUrl) => {
+export const createShopifySubscription = async (
+  shopDomain,
+  accessToken,
+  planName,
+  price,
+  returnUrl
+) => {
+  const cleanShop = assertValidShopDomain(shopDomain);
+  const plainToken = resolvePlainToken(accessToken);
+  const isTestMode = process.env.SHOPIFY_BILLING_TEST_MODE === 'true';
+
   const query = `
     mutation AppSubscriptionCreate($name: String!, $returnUrl: URL!, $price: Decimal!, $test: Boolean) {
       appSubscriptionCreate(
@@ -166,27 +245,104 @@ export const createShopifySubscription = async (shopDomain, accessToken, planNam
 
   const variables = {
     name: planName,
-    returnUrl: returnUrl,
+    returnUrl,
     price: Number(price).toFixed(2),
-    test: true // Live পেমেন্টের সময় false করবেন
+    test: isTestMode
   };
 
   const response = await axios.post(
-    `https://${shopDomain}/admin/api/2024-10/graphql.json`,
+    `https://${cleanShop}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`,
     { query, variables },
     {
       headers: {
         'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': accessToken ? decryptToken(accessToken) : accessToken
-      }
+        'X-Shopify-Access-Token': plainToken
+      },
+      timeout: SHOPIFY_TIMEOUT_MS
     }
   );
 
-  const resData = response.data?.data?.appSubscriptionCreate;
+  if (response.data?.errors?.length > 0) {
+    throw new Error(response.data.errors[0].message || 'Shopify GraphQL billing error.');
+  }
 
+  const resData = response.data?.data?.appSubscriptionCreate;
   if (resData?.userErrors?.length > 0) {
     throw new Error(resData.userErrors[0].message);
   }
+  if (!resData?.confirmationUrl) {
+    throw new Error('Shopify did not return a billing confirmation URL.');
+  }
 
-  return resData?.confirmationUrl;
+  return resData.confirmationUrl;
+};
+
+// 5. Verify App Subscription Charge Directly Against Shopify Admin GraphQL API
+export const verifyShopifySubscriptionCharge = async (shopDomain, accessToken, chargeId) => {
+  const cleanShop = assertValidShopDomain(shopDomain);
+  const plainToken = resolvePlainToken(accessToken);
+  const cleanChargeId = String(chargeId || '').trim();
+
+  if (!/^\d+$/.test(cleanChargeId)) {
+    return null;
+  }
+
+  const query = `
+    query VerifyAppSubscription($id: ID!) {
+      node(id: $id) {
+        ... on AppSubscription {
+          id
+          name
+          status
+          test
+          lineItems {
+            plan {
+              pricingDetails {
+                ... on AppRecurringPricing {
+                  price {
+                    amount
+                    currencyCode
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const response = await axios.post(
+    `https://${cleanShop}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`,
+    {
+      query,
+      variables: { id: `gid://shopify/AppSubscription/${cleanChargeId}` }
+    },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': plainToken
+      },
+      timeout: SHOPIFY_TIMEOUT_MS
+    }
+  );
+
+  if (response.data?.errors?.length > 0) {
+    throw new Error(response.data.errors[0].message || 'Shopify GraphQL verification error.');
+  }
+
+  const node = response.data?.data?.node;
+  if (!node) return null;
+
+  const amountRaw = node.lineItems?.[0]?.plan?.pricingDetails?.price?.amount;
+  const currencyCode = node.lineItems?.[0]?.plan?.pricingDetails?.price?.currencyCode || 'USD';
+
+  return {
+    id: node.id,
+    name: node.name,
+    status: node.status,
+    test: Boolean(node.test),
+    amount: amountRaw !== undefined ? Number(amountRaw) : -1,
+    currencyCode
+  };
 };

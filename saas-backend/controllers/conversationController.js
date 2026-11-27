@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { supabase } from '../config/supabase.js';
 import { enqueueOutboundMessage } from '../services/queueService.js';
 import { checkAndIncrementMetaUsage } from '../services/usageService.js';
+
 export const getConversations = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
@@ -42,12 +43,11 @@ export const getConversations = async (req, res) => {
       conversations: conversations || [],
       store_ai_active: storeAiActive
     });
-
   } catch (error) {
     console.error('[UNIFIED INBOX FETCH ERROR]:', error.message);
     return res.status(500).json({
       success: false,
-      error: error.message
+      error: 'Failed to fetch conversations.'
     });
   }
 };
@@ -57,7 +57,7 @@ export const sendManualMessage = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
     if (!orgId) {
-      return res.status(400).json({ success: false, error: 'Organization ID missing.' });
+      return res.status(401).json({ success: false, error: 'Unauthorized: Organization ID missing.' });
     }
 
     const {
@@ -87,7 +87,6 @@ export const sendManualMessage = async (req, res) => {
       });
     }
 
-    // Rule 1: Caption/text max 1024 chars (WhatsApp limit)
     if (cleanText.length > 1024) {
       return res.status(400).json({
         success: false,
@@ -101,6 +100,23 @@ export const sendManualMessage = async (req, res) => {
         success: false,
         error: `Unsupported platform: ${platform}`,
       });
+    }
+
+    // 0. Verify conversation ownership before uploading media or inserting messages (IDOR protection)
+    if (conversationId) {
+      const { data: ownedConv } = await supabase
+        .from('conversations')
+        .select('id')
+        .eq('id', conversationId)
+        .eq('org_id', orgId)
+        .maybeSingle();
+
+      if (!ownedConv) {
+        return res.status(404).json({
+          success: false,
+          error: 'Conversation not found.',
+        });
+      }
     }
 
     // 1. Fetch active integration for this org & platform
@@ -119,7 +135,7 @@ export const sendManualMessage = async (req, res) => {
       });
     }
 
-    // 2. Rule 7: Check 24-Hour Customer Service Window before uploading or saving
+    // 2. Check 24-Hour Customer Service Window before uploading or saving
     if (conversationId) {
       const { data: lastCustomerMsg } = await supabase
         .from('messages')
@@ -204,7 +220,7 @@ export const sendManualMessage = async (req, res) => {
         console.error('[SUPABASE IMAGE UPLOAD ERROR]:', uploadErr.message);
         return res.status(500).json({
           success: false,
-          error: `Image upload failed: ${uploadErr.message}`,
+          error: 'Image upload failed.',
         });
       }
 
@@ -269,7 +285,7 @@ export const sendManualMessage = async (req, res) => {
         console.error('[SUPABASE AUDIO UPLOAD ERROR]:', uploadErr.message);
         return res.status(500).json({
           success: false,
-          error: `Voice upload failed: ${uploadErr.message}`,
+          error: 'Voice upload failed.',
         });
       }
 
@@ -284,7 +300,7 @@ export const sendManualMessage = async (req, res) => {
       }
     }
 
-    // 4. Rule 2: Count 1 message = 1 usage credit
+    // 4. Count 1 message = 1 usage credit
     try {
       const usage = await checkAndIncrementMetaUsage(orgId, customerPhone);
       if (!usage.allowed) {
@@ -297,7 +313,7 @@ export const sendManualMessage = async (req, res) => {
       console.warn('[MANUAL SEND USAGE WARN]:', usageErr.message);
     }
 
-    // 5. Rule 2 & 4: Insert ONE row into messages table using media_url & media_type
+    // 5. Insert ONE row into messages table using media_url & media_type
     const mediaUrl = uploadedAudioUrl || uploadedImageUrl || null;
     const mediaType = uploadedAudioUrl ? 'audio' : uploadedImageUrl ? 'image' : 'text';
     const displayContent =
@@ -344,7 +360,7 @@ export const sendManualMessage = async (req, res) => {
         .eq('org_id', orgId);
     }
 
-    // 6. Rule 3: Enqueue via BullMQ outboundWorker with senderType: 'human' (bypasses all Bot Pause guards)
+    // 6. Enqueue via BullMQ outboundWorker with senderType: 'human'
     if (uploadedAudioUrl) {
       const audioPayload =
         normalizedPlatform === 'whatsapp'
@@ -439,43 +455,51 @@ export const sendManualMessage = async (req, res) => {
     });
   } catch (error) {
     console.error('[MANUAL SEND ERROR]:', error.message);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to send message.' });
   }
 };
+
 // 3. Toggle AI Active State
 export const toggleAiState = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
     if (!orgId) {
-      return res.status(400).json({ success: false, error: 'Organization ID missing.' });
+      return res.status(401).json({ success: false, error: 'Unauthorized: Organization ID missing.' });
     }
 
     const { id } = req.params;
     const { ai_active } = req.body;
 
+    if (typeof ai_active !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'ai_active boolean is required.' });
+    }
+
     const { data, error } = await supabase
       .from('conversations')
-      .update({ ai_active: ai_active })
+      .update({ ai_active })
       .eq('id', id)
       .eq('org_id', orgId)
       .select();
 
-    if (error) {
-      throw error;
+    if (error) throw error;
+
+    if (!data || data.length === 0) {
+      return res.status(404).json({ success: false, error: 'Conversation not found.' });
     }
 
     return res.status(200).json({ success: true, data });
   } catch (error) {
     console.error('[TOGGLE AI ERROR]:', error.message);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to update AI state.' });
   }
 };
+
 // 4. Get Overall Store AI Status (bot_configs.is_active)
 export const getStorePauseStatus = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
     if (!orgId) {
-      return res.status(400).json({ success: false, error: 'Organization ID missing.' });
+      return res.status(401).json({ success: false, error: 'Unauthorized: Organization ID missing.' });
     }
 
     const { data: botConfig, error } = await supabase
@@ -495,7 +519,7 @@ export const getStorePauseStatus = async (req, res) => {
     });
   } catch (error) {
     console.error('[GET STORE PAUSE ERROR]:', error.message);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to fetch store AI status.' });
   }
 };
 
@@ -504,7 +528,7 @@ export const toggleStorePause = async (req, res) => {
   try {
     const orgId = req.orgId || req.user?.org_id;
     if (!orgId) {
-      return res.status(400).json({ success: false, error: 'Organization ID missing.' });
+      return res.status(401).json({ success: false, error: 'Unauthorized: Organization ID missing.' });
     }
 
     const { is_active } = req.body;
@@ -522,7 +546,7 @@ export const toggleStorePause = async (req, res) => {
     if (existing?.id) {
       const { error: updateErr } = await supabase
         .from('bot_configs')
-        .update({ is_active: is_active, updated_at: new Date().toISOString() })
+        .update({ is_active, updated_at: new Date().toISOString() })
         .eq('org_id', orgId);
 
       if (updateErr) throw updateErr;
@@ -531,7 +555,7 @@ export const toggleStorePause = async (req, res) => {
         .from('bot_configs')
         .insert({
           org_id: orgId,
-          is_active: is_active,
+          is_active,
           updated_at: new Date().toISOString()
         });
 
@@ -540,11 +564,11 @@ export const toggleStorePause = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      is_active: is_active,
+      is_active,
       store_ai_active: is_active
     });
   } catch (error) {
     console.error('[TOGGLE STORE PAUSE ERROR]:', error.message);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to update store AI state.' });
   }
 };

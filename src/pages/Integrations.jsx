@@ -207,74 +207,104 @@ const handleWhatsAppCodeExchange = async (code) => {
     return channels.find((c) => c.platform === platform);
   };
 
- // LOGIC: Enterprise OAuth Flow (Facebook Messenger vs Standalone Instagram)
-  const handleMetaOAuth = (platformKey) => {
-    const { token, myOrgId } = getTokenAndOrgId();
+ // LOGIC: Enterprise OAuth Flow (Signed State + Safari Popup Safe)
+  const handleMetaOAuth = async (platformKey) => {
+    const { token } = getTokenAndOrgId();
     if (!token) {
       toast({ title: "Authentication error", description: "Please log in again.", variant: "destructive" });
       return;
     }
 
-    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    
-    // 🛡️ Fix 1: State must be short (UUID + platformKey is only ~45 chars, well under 128 chars limit)
-    const customState = encodeURIComponent(`${platformKey}__${myOrgId || 'default'}`);
-
-    let oauthUrl = '';
-    if (platformKey === 'instagram') {
-            const igAppId = '1040716822144110';
-        // Line 214-218 Replace:
-        const igRedirectUri = isLocal
-            ? 'http://localhost:5000/api/auth/instagram/callback'
-            : 'https://api.growcorebot.com/api/auth/instagram/callback';
-        const igScope = 'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments';
-        
-        oauthUrl = `https://www.instagram.com/oauth/authorize?force_reauth=true&client_id=${igAppId}&redirect_uri=${encodeURIComponent(igRedirectUri)}&scope=${igScope}&response_type=code&state=${customState}`;
-    } else {
-      // Standard Facebook Messenger Flow
-      const fbAppId = isLocal
-        ? (import.meta.env.VITE_DEV_META_APP_ID || '1457050622922623')
-        : (import.meta.env.VITE_PROD_META_APP_ID || '1457050622922623');
-
-      const fbRedirectUri = isLocal
-        ? 'https://unloving-unnamed-flight.ngrok-free.dev/api/auth/meta/callback'
-        : 'https://api.growcorebot.com/api/auth/meta/callback';
-
-      const fbScope = 'pages_show_list,pages_messaging,pages_read_engagement';
-
-      oauthUrl = `https://www.facebook.com/v20.0/dialog/oauth?client_id=${fbAppId}&redirect_uri=${encodeURIComponent(fbRedirectUri)}&scope=${fbScope}&state=${customState}&response_type=code&auth_type=rerequest`;
+    // Open popup synchronously BEFORE await (prevents Safari/Chrome popup blocker)
+    const popup = window.open("about:blank", "ConnectMeta", "width=600,height=750,status=yes,resizable=yes");
+    if (!popup) {
+      toast({
+        title: "Popup Blocked",
+        description: "Please allow popups for growcorebot.com and try again.",
+        variant: "destructive"
+      });
+      return;
     }
 
-    console.log("EXACT OAUTH URL:", oauthUrl);
-    const popup = window.open(oauthUrl, "ConnectMeta", "width=600,height=750,status=yes,resizable=yes");
+    try {
+      // Fetch HMAC-signed, single-use OAuth state from backend
+      const stateRes = await fetch(
+        `${API_BASE_URL}/auth/oauth-state?platform=${encodeURIComponent(platformKey)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        }
+      );
+      const stateData = await stateRes.json();
 
-        const handlePopupMessage = async (event) => {
-            const allowedOrigins = [
-                'https://api.growcorebot.com',
-                'https://unloving-unnamed-flight.ngrok-free.dev',
-                'http://localhost:5000',
-                'http://localhost:5173',
-                'http://127.0.0.1:5173'
-            ];
-            if (!allowedOrigins.includes(event.origin)) return;
+      if (!stateRes.ok || !stateData.state) {
+        throw new Error(stateData.error || "Failed to initialize secure OAuth session.");
+      }
 
-            if (event.data?.status === "success") {
-                toast({ title: `${platformKey === 'messenger' ? 'Facebook' : 'Instagram'} connected successfully!` });
-                fetchActiveIntegrations();
-                window.removeEventListener("message", handlePopupMessage);
-            }
-        };
+      const customState = encodeURIComponent(stateData.state);
+      const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
 
-        window.addEventListener("message", handlePopupMessage);
+      let oauthUrl = "";
+      if (platformKey === "instagram") {
+        const igAppId = "1040716822144110";
+        const igRedirectUri = isLocal
+          ? "http://localhost:5000/api/auth/instagram/callback"
+          : "https://api.growcorebot.com/api/auth/instagram/callback";
+        const igScope = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments";
 
-        const timer = setInterval(() => {
-            if (popup && popup.closed) {
-                clearInterval(timer);
-                window.removeEventListener("message", handlePopupMessage);
-                fetchActiveIntegrations();
-            }
-        }, 500);
-    };
+        oauthUrl = `https://www.instagram.com/oauth/authorize?force_reauth=true&client_id=${igAppId}&redirect_uri=${encodeURIComponent(igRedirectUri)}&scope=${igScope}&response_type=code&state=${customState}`;
+      } else {
+        const fbAppId = isLocal
+          ? (import.meta.env.VITE_DEV_META_APP_ID || "1457050622922623")
+          : (import.meta.env.VITE_PROD_META_APP_ID || "1457050622922623");
+
+        const fbRedirectUri = isLocal
+          ? "https://unloving-unnamed-flight.ngrok-free.dev/api/auth/meta/callback"
+          : "https://api.growcorebot.com/api/auth/meta/callback";
+
+        const fbScope = "pages_show_list,pages_messaging,pages_read_engagement";
+
+        oauthUrl = `https://www.facebook.com/v20.0/dialog/oauth?client_id=${fbAppId}&redirect_uri=${encodeURIComponent(fbRedirectUri)}&scope=${fbScope}&state=${customState}&response_type=code&auth_type=rerequest`;
+      }
+
+      popup.location.href = oauthUrl;
+
+      const handlePopupMessage = (event) => {
+        const allowedOrigins = [
+          "https://api.growcorebot.com",
+          "https://unloving-unnamed-flight.ngrok-free.dev",
+          "http://localhost:5000",
+          "http://localhost:5173",
+          "http://127.0.0.1:5173"
+        ];
+        if (!allowedOrigins.includes(event.origin)) return;
+
+        if (event.data?.status === "success") {
+          toast({ title: `${platformKey === "messenger" ? "Facebook" : "Instagram"} connected successfully!` });
+          fetchActiveIntegrations();
+          window.removeEventListener("message", handlePopupMessage);
+        }
+      };
+
+      window.addEventListener("message", handlePopupMessage);
+
+      const timer = setInterval(() => {
+        if (popup.closed) {
+          clearInterval(timer);
+          window.removeEventListener("message", handlePopupMessage);
+          fetchActiveIntegrations();
+        }
+      }, 500);
+    } catch (error) {
+      popup.close();
+      toast({
+        title: "Connection Error",
+        description: error.message || "Could not start authentication.",
+        variant: "destructive"
+      });
+    }
+  };
    
 
   const handleDisconnect = async (platformKey) => {

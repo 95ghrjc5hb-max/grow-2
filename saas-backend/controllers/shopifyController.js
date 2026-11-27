@@ -1,288 +1,529 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import axios from 'axios';
-import jwt from 'jsonwebtoken';
 import { supabase } from '../config/supabase.js';
+import { redisConnection } from '../config/queue.js';
 import { handleCustomerMessage } from '../services/aiAgentService.js';
 import { generateEmbedding, buildProductEmbeddingText } from '../services/ragService.js';
-import { checkAndIncrementShopifyUsage } from "../services/usageService.js";
-import * as shopifyService from "../services/shopifyService.js";
-import { encryptToken, decryptToken } from "../utils/tokenCrypto.js";
-// 1. BEGIN AUTH: Redirect to Shopify OAuth (User Logged In from Dashboard)
+import { checkAndIncrementShopifyUsage } from '../services/usageService.js';
+import * as shopifyService from '../services/shopifyService.js';
+import { encryptToken } from '../utils/tokenCrypto.js';
+
+const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-07';
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const BILLING_STATE_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const CHARGE_REPLAY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+// Confirmed authoritative server-side Shopify plan catalog (NEVER trust req.body.price)
+export const SHOPIFY_PLANS = {
+  pro: { key: 'pro', name: 'Grow Pro', price: 15, limit: 2000 },
+  premium: { key: 'premium', name: 'Grow Premium', price: 30, limit: 5000 },
+  unlimited: { key: 'unlimited', name: 'Grow Unlimited', price: 60, limit: 10000 }
+};
+
+export function resolveShopifyPlan(rawPlanName) {
+  const normalized = String(rawPlanName || '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized.includes('unlimited') || normalized === '60') return SHOPIFY_PLANS.unlimited;
+  if (normalized.includes('premium') || normalized === '30') return SHOPIFY_PLANS.premium;
+  if (normalized.includes('pro') || normalized === '15') return SHOPIFY_PLANS.pro;
+  return null;
+}
+
+// Local-dev-only fallback if local Redis is not running (Production strictly requires Redis)
+const devUsedKeysFallback = new Map();
+
+async function redisCommandWithTimeout(fn, timeoutMs = 2000) {
+  return Promise.race([
+    fn(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Redis command timeout')), timeoutMs))
+  ]);
+}
+
+async function isKeyConsumed(redisKey) {
+  try {
+    const exists = await redisCommandWithTimeout(() => redisConnection.exists(redisKey));
+    return exists === 1;
+  } catch (err) {
+    if (IS_PRODUCTION) {
+      console.error('[SHOPIFY REDIS ERROR] State existence check failed:', err.message);
+      throw new Error('State verification service unavailable.');
+    }
+    const exp = devUsedKeysFallback.get(redisKey);
+    if (exp && Date.now() <= exp) return true;
+    devUsedKeysFallback.delete(redisKey);
+    return false;
+  }
+}
+
+// Atomic single-use lock: returns true ONLY on first consumption, false if already used
+async function consumeKeyOnce(redisKey, ttlMs) {
+  try {
+    const result = await redisCommandWithTimeout(() =>
+      redisConnection.set(redisKey, '1', 'PX', ttlMs, 'NX')
+    );
+    return result === 'OK';
+  } catch (err) {
+    if (IS_PRODUCTION) {
+      console.error('[SHOPIFY REDIS ERROR] Atomic state consume failed:', err.message);
+      throw new Error('State verification service unavailable.');
+    }
+    const exp = devUsedKeysFallback.get(redisKey);
+    if (exp && Date.now() <= exp) return false;
+    devUsedKeysFallback.set(redisKey, Date.now() + ttlMs);
+    return true;
+  }
+}
+
+function getSigningSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET is required for Shopify state signing.');
+  return secret;
+}
+
+function signStateToken(payloadObj, ttlMs) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      ...payloadObj,
+      exp: Date.now() + ttlMs,
+      n: crypto.randomBytes(12).toString('hex')
+    }),
+    'utf8'
+  ).toString('base64url');
+
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(payload)
+    .digest('base64url');
+
+  return `${payload}.${sig}`;
+}
+
+function verifyStateSignature(token) {
+  if (!token || typeof token !== 'string') return null;
+
+  let decoded = token.trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    return null;
+  }
+
+  const parts = decoded.split('.');
+  if (parts.length !== 2) return null;
+
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  let data;
+  try {
+    data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (!data?.exp || !data?.n || Date.now() > data.exp) return null;
+  return data;
+}
+
+// Official Shopify OAuth HMAC verification (escapes %, &, = in keys; %, & in values; supports arrays)
+function escapeShopifyHmacKey(key) {
+  return String(key).replace(/%/g, '%25').replace(/&/g, '%26').replace(/=/g, '%3D');
+}
+
+function escapeShopifyHmacValue(val) {
+  if (Array.isArray(val)) {
+    const items = val.map((v) => `"${String(v ?? '').replace(/%/g, '%25').replace(/&/g, '%26')}"`);
+    return `[${items.join(', ')}]`;
+  }
+  return String(val ?? '').replace(/%/g, '%25').replace(/&/g, '%26');
+}
+
+function verifyShopifyOAuthHmac(queryObj, clientSecret) {
+  const { hmac } = queryObj || {};
+  if (!hmac || typeof hmac !== 'string' || !clientSecret) return false;
+
+  const message = Object.keys(queryObj)
+    .filter((key) => key !== 'hmac' && key !== 'signature')
+    .sort()
+    .map((key) => `${escapeShopifyHmacKey(key)}=${escapeShopifyHmacValue(queryObj[key])}`)
+    .join('&');
+
+  const expectedHmac = crypto
+    .createHmac('sha256', clientSecret)
+    .update(message, 'utf8')
+    .digest('hex');
+
+  const sigBuf = Buffer.from(hmac.toLowerCase(), 'utf8');
+  const expBuf = Buffer.from(expectedHmac.toLowerCase(), 'utf8');
+  return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+// Consistent pgvector embedding format across both initial sync and real-time webhooks
+function normalizeEmbedding(embedding) {
+  return Array.isArray(embedding) && embedding.length > 0 ? embedding : null;
+}
+
+async function resolveOrgIdFromSupabaseToken(jwtToken) {
+  if (!jwtToken || typeof jwtToken !== 'string') return null;
+  const { data: userData, error } = await supabase.auth.getUser(jwtToken);
+  if (error || !userData?.user?.id) return null;
+
+  const userId = userData.user.id;
+
+  const { data: member } = await supabase
+    .from('organization_members')
+    .select('org_id')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (member?.org_id) return member.org_id;
+
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('org_id')
+    .eq('id', userId)
+    .maybeSingle();
+
+  return profile?.org_id || null;
+}
+
+function buildSignedBillingReturnUrl(workspaceId, planConfig) {
+  const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/+$/, '');
+  const billingState = signStateToken(
+    { o: workspaceId, planKey: planConfig.key, t: 'shopify_billing' },
+    BILLING_STATE_TTL_MS
+  );
+  return `${backendUrl}/api/v1/shopify/billing/callback?billing_state=${encodeURIComponent(billingState)}`;
+}
+
+// =========================================================================
+// 1. BEGIN AUTH: Redirect to Shopify OAuth (Signed State — Zero JWT Leak)
+// =========================================================================
 export const beginShopifyAuth = async (req, res) => {
   try {
-    const shop = req.query.shop;
-    const token = req.query.token || (req.headers.authorization ? req.headers.authorization.split(' ')[1] : null);
-
-    // Shopify Review bot token chara ashe, tai sudhu shop domain check hobe
-    if (!shop) {
-      return res.status(400).json({ success: false, error: 'Shop domain is required' });
+    const cleanShop = shopifyService.normalizeShopifyDomain(req.query.shop);
+    if (!cleanShop) {
+      return res.status(400).json({ success: false, error: 'A valid .myshopify.com domain is required.' });
     }
 
-    let cleanShop = shop.replace(/^https?:\/\//, '').replace(/\/$/, '').trim().toLowerCase();
-    if (!cleanShop.includes('.myshopify.com')) {
-      cleanShop = cleanShop + '.myshopify.com';
+    const rawToken =
+      req.query.token ||
+      (req.headers.authorization?.startsWith('Bearer ')
+        ? req.headers.authorization.split(' ')[1]
+        : null);
+
+    // Verify Supabase JWT server-side right now; NEVER put raw JWT in OAuth state
+    let verifiedOrgId = req.orgId || null;
+    if (!verifiedOrgId && rawToken) {
+      verifiedOrgId = await resolveOrgIdFromSupabaseToken(String(rawToken));
+      if (!verifiedOrgId) {
+        return res.status(401).json({ success: false, error: 'Invalid or expired session token.' });
+      }
     }
 
     const scopes = process.env.SHOPIFY_SCOPES || 'read_products,write_products,read_orders,write_orders';
-    const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/$/, '');
-    const redirectUri = backendUrl + '/api/v1/shopify/callback';
+    const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/+$/, '');
+    const redirectUri = `${backendUrl}/api/v1/shopify/callback`;
     const clientId = process.env.SHOPIFY_CLIENT_ID || process.env.SHOPIFY_API_KEY;
 
-    // Token thakle state-e jabe, na thakle safe fallback state
-    const state = token ? token : Buffer.from(JSON.stringify({ shop: cleanShop, isShopifyBot: true })).toString('base64');
+    if (!clientId) {
+      throw new Error('SHOPIFY_CLIENT_ID is missing.');
+    }
 
-    const installUrl = 'https://' + cleanShop + '/admin/oauth/authorize?client_id=' + clientId + '&scope=' + encodeURIComponent(scopes) + '&redirect_uri=' + encodeURIComponent(redirectUri) + '&state=' + encodeURIComponent(state);
+    const signedState = signStateToken(
+      {
+        o: verifiedOrgId,
+        s: cleanShop,
+        bot: !verifiedOrgId,
+        t: 'shopify_oauth'
+      },
+      OAUTH_STATE_TTL_MS
+    );
+
+    const installUrl =
+      `https://${cleanShop}/admin/oauth/authorize` +
+      `?client_id=${encodeURIComponent(clientId)}` +
+      `&scope=${encodeURIComponent(scopes)}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&state=${encodeURIComponent(signedState)}`;
 
     return res.redirect(installUrl);
   } catch (error) {
-    console.error('[shopifyController] Error starting OAuth:', error);
-    return res.status(500).json({ success: false, error: 'Failed to initiate Shopify authorization' });
+    console.error('[shopifyController] Error starting OAuth:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to initiate Shopify authorization.' });
   }
 };
 
-// 2. CALLBACK: Store Integration & Auto-Generate Product Embeddings
+// =========================================================================
+// 2. CALLBACK: Verify Shopify HMAC + Redis Single-Use State & Sync Products
+// =========================================================================
 export const handleShopifyCallback = async (req, res) => {
   try {
-    const { code, shop, state } = req.query;
+    const { code, shop, state, host } = req.query;
+    const cleanShopDomain = shopifyService.normalizeShopifyDomain(shop);
 
-    if (!code || !shop) {
-      return res.status(400).send('Missing code or shop parameter');
+    if (!code || !cleanShopDomain || !state) {
+      return res.status(400).send('Missing or invalid OAuth callback parameters.');
     }
 
-    const cleanShopDomain = shop.replace(/^https?:\/\//, '').replace(/\/$/, '').trim().toLowerCase();
-
-    // REPLACE LINE 52 TO 71 WITH THIS:
-    // Step A: Extract authenticated user from state token safely
-    let userId = null;
-    let targetOrgId = null;
-
-    try {
-      if (state && state.includes('.')) {
-        const base64Url = state.split('.')[1];
-        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-        const decodedPayload = JSON.parse(Buffer.from(base64, 'base64').toString());
-        userId = decodedPayload.sub || decodedPayload.user_id || decodedPayload.id;
-      }
-    } catch (err) {
-      console.warn('[shopifyController] State decoding bypassed for Shopify Bot:', err.message);
-    }
-
-    // Step B: Resolve organization ID or fallback for Shopify Review bot
-    if (userId) {
-      const { data: memberRecord } = await supabase
-        .from('organization_members')
-        .select('org_id')
-        .eq('user_id', userId)
-        .maybeSingle();
-
-      targetOrgId = memberRecord?.org_id || userId;
-    } else {
-      targetOrgId = cleanShopDomain;
-    }
-
-  
-// Step C: Exchange code with Shopify for access token
     const clientId = process.env.SHOPIFY_CLIENT_ID || process.env.SHOPIFY_API_KEY;
     const clientSecret = process.env.SHOPIFY_CLIENT_SECRET || process.env.SHOPIFY_API_SECRET;
 
-    const tokenResponse = await axios.post(`https://${cleanShopDomain}/admin/oauth/access_token`, {
-      client_id: clientId,
-      client_secret: clientSecret,
-      code
-    });
-    
-   let accessToken = tokenResponse.data.access_token;
-    console.log('[shopifyController] Access Token acquired successfully for shop:', cleanShopDomain);
-
-    // Step D: Upsert into integrations table (Safe Check)
-    const { data: existingInteg } = await supabase
-      .from('integrations')
-      .select('id')
-      .eq('org_id', targetOrgId)
-      .eq('platform', 'shopify')
-      .maybeSingle();
-
-    const integrationPayload = {
-      org_id: targetOrgId,
-      platform: 'shopify',
-      page_id: cleanShopDomain,
-      access_token: accessToken ? encryptToken(accessToken) : accessToken,
-      is_connected: true,
-      status: 'connected',
-      updated_at: new Date().toISOString(),
-    };
-
-    let integError;
-    if (existingInteg) {
-      const { error } = await supabase
-        .from('integrations')
-        .update(integrationPayload)
-        .eq('id', existingInteg.id);
-      integError = error;
-    } else {
-      const { error } = await supabase
-        .from('integrations')
-        .insert(integrationPayload);
-      integError = error;
+    if (!clientId || !clientSecret) {
+      throw new Error('Shopify app credentials are missing on server.');
     }
 
-    if (integError) {
-      console.error('[shopifyController] Supabase Integration Save Error:', integError);
-    } else {
-      console.log(`[shopifyController] Store connected & saved to DB: ${cleanShopDomain} -> Org: ${targetOrgId}`);
+    // Step A: Verify Shopify OAuth HMAC signature
+    if (!verifyShopifyOAuthHmac(req.query, clientSecret)) {
+      console.warn('[shopifyController] Invalid Shopify OAuth HMAC for shop:', cleanShopDomain);
+      return res.status(403).send('Invalid Shopify HMAC signature.');
     }
 
-    // Step E: Fetch all Shopify products & AUTOMATICALLY generate Embeddings
-    (async () => {
-      try {
-        console.log(`[shopifyController] Starting auto product sync for ${cleanShopDomain}...`);
-       const productsRes = await axios.get(`https://${cleanShopDomain}/admin/api/2026-07/products.json`, {
-          headers: {
-            'X-Shopify-Access-Token': accessToken,
-            'Content-Type': 'application/json',
-          },
-        });
+    // Step B: Verify signed state & atomically consume nonce in Redis
+    const stateData = verifyStateSignature(String(state));
+    if (!stateData || stateData.t !== 'shopify_oauth' || stateData.s !== cleanShopDomain) {
+      return res.status(403).send('Invalid or expired OAuth state. Please try connecting again.');
+    }
 
-        const shopifyProducts = productsRes.data.products || [];
-        console.log(`[shopifyController] Fetched ${shopifyProducts.length} products. Generating embeddings...`);
+    const consumed = await consumeKeyOnce(
+      `shopify:oauth:used:${stateData.n}`,
+      Math.max(stateData.exp - Date.now(), 60_000)
+    );
+    if (!consumed) {
+      return res.status(403).send('OAuth state has already been used. Please try connecting again.');
+    }
 
-        for (const sp of shopifyProducts) {
-         const productData = {
-                org_id: targetOrgId,
-                name: sp.title,
-                description: sp.body_html ? sp.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
-                price: Number(sp.variants?.[0]?.price) || 0,
-                image_url: sp.images?.[0]?.src || null,
-                stock_status: (sp.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
-                shopify_product_id: String(sp.id)
+    // Step C: Resolve verified org_id (NEVER write shop domain into org_id UUID column)
+    let targetOrgId = stateData.o || null;
+
+    if (!targetOrgId) {
+      const { data: existingShop } = await supabase
+        .from('integrations')
+        .select('org_id')
+        .eq('platform', 'shopify')
+        .eq('page_id', cleanShopDomain)
+        .maybeSingle();
+
+      targetOrgId = existingShop?.org_id || null;
+    }
+
+    // Step D: Exchange code with Shopify for permanent access token
+    const tokenResponse = await axios.post(
+      `https://${cleanShopDomain}/admin/oauth/access_token`,
+      {
+        client_id: clientId,
+        client_secret: clientSecret,
+        code
+      },
+      { timeout: 15000 }
+    );
+
+    const accessToken = tokenResponse.data?.access_token;
+    if (!accessToken) {
+      throw new Error('Failed to retrieve access token from Shopify.');
+    }
+
+    console.log('[shopifyController] Access Token acquired for shop:', cleanShopDomain);
+
+    // Step E: Save integration & sync products ONLY when linked to a verified Grow org_id
+    if (targetOrgId) {
+      const { data: existingInteg } = await supabase
+        .from('integrations')
+        .select('id')
+        .eq('org_id', targetOrgId)
+        .eq('platform', 'shopify')
+        .maybeSingle();
+
+      const integrationPayload = {
+        org_id: targetOrgId,
+        platform: 'shopify',
+        page_id: cleanShopDomain,
+        access_token: encryptToken(accessToken),
+        is_connected: true,
+        status: 'connected',
+        updated_at: new Date().toISOString()
+      };
+
+      const { error: integError } = existingInteg
+        ? await supabase.from('integrations').update(integrationPayload).eq('id', existingInteg.id)
+        : await supabase.from('integrations').insert(integrationPayload);
+
+      if (integError) {
+        console.error('[shopifyController] Supabase Integration Save Error:', integError.message);
+      } else {
+        console.log(`[shopifyController] Store connected: ${cleanShopDomain} -> Org: ${targetOrgId}`);
+      }
+
+      // Background product sync & embeddings
+      (async () => {
+        try {
+          const productsRes = await axios.get(
+            `https://${cleanShopDomain}/admin/api/${SHOPIFY_API_VERSION}/products.json?limit=250`,
+            {
+              headers: {
+                'X-Shopify-Access-Token': accessToken,
+                'Content-Type': 'application/json'
+              },
+              timeout: 15000
+            }
+          );
+
+          const shopifyProducts = productsRes.data?.products || [];
+          for (const sp of shopifyProducts) {
+            const productData = {
+              org_id: targetOrgId,
+              name: sp.title,
+              description: sp.body_html ? sp.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
+              price: Number(sp.variants?.[0]?.price) || 0,
+              image_url: sp.images?.[0]?.src || null,
+              stock_status: (sp.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
+              shopify_product_id: String(sp.id)
             };
 
-          const textToEmbed = buildProductEmbeddingText(productData);
-          const embedding = await generateEmbedding(textToEmbed);
+            const textToEmbed = buildProductEmbeddingText(productData);
+            const embedding = await generateEmbedding(textToEmbed);
 
-          await supabase.from('products').upsert({
-            ...productData,
-            embedding: embedding ? embedding : null,
-          }, { onConflict: 'org_id,shopify_product_id' });
+            const { error: prodErr } = await supabase.from('products').upsert(
+              {
+                ...productData,
+                embedding: normalizeEmbedding(embedding)
+              },
+              { onConflict: 'org_id,shopify_product_id' }
+            );
+            if (prodErr) {
+              console.error('[shopifyController] Product upsert error:', prodErr.message);
+            }
+          }
+
+          console.log(`[shopifyController] Auto-sync completed for ${shopifyProducts.length} items`);
+        } catch (syncErr) {
+          console.error('[shopifyController] Background product sync error:', syncErr.message);
         }
-
-        console.log(`[shopifyController] Auto-sync & Embeddings completed for ${shopifyProducts.length} items`);
-      } catch (syncErr) {
-        console.error('[shopifyController] Background product sync error:', syncErr.response?.data || syncErr.message);
-      }
-    })();
+      })();
+    } else {
+      console.warn(
+        `[shopifyController] Direct Shopify install for ${cleanShopDomain} without Grow workspace link — skipping unlinked DB write.`
+      );
+    }
 
     // Step F: Register Webhooks for Real-Time Sync
     const webhookTopics = ['products/create', 'products/update', 'products/delete'];
-    const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/$/, '');
+    const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/+$/, '');
 
     for (const topic of webhookTopics) {
       try {
-       await axios.post(`https://${cleanShopDomain}/admin/api/2026-07/webhooks.json`, {
-          webhook: {
-            topic: topic,
-            address: `${backendUrl}/api/v1/shopify/webhook`,
-            format: 'json',
+        await axios.post(
+          `https://${cleanShopDomain}/admin/api/${SHOPIFY_API_VERSION}/webhooks.json`,
+          {
+            webhook: {
+              topic,
+              address: `${backendUrl}/api/v1/shopify/webhook`,
+              format: 'json'
+            }
           },
-        }, {
-          headers: {
-            'X-Shopify-Access-Token': accessToken,
-            'Content-Type': 'application/json',
-          },
-        });
-        console.log(`[shopifyController] Webhook registered successfully: ${topic}`);
+          {
+            headers: {
+              'X-Shopify-Access-Token': accessToken,
+              'Content-Type': 'application/json'
+            },
+            timeout: 10000
+          }
+        );
       } catch (webhookErr) {
-        console.warn(`[shopifyController] Webhook ${topic} registration skipped/failed:`, webhookErr.response?.data || webhookErr.message);
+        console.warn(`[shopifyController] Webhook ${topic} skipped:`, webhookErr.response?.data || webhookErr.message);
       }
     }
 
-   const host = req.query.host;
-    const sanitizedHost = host || Buffer.from(cleanShopDomain + '/admin').toString('base64');
-    const appClientId = process.env.SHOPIFY_CLIENT_ID || process.env.SHOPIFY_API_KEY;
-    const shopifyAdminUrl = 'https://' + cleanShopDomain + '/admin/apps/' + appClientId + '?host=' + sanitizedHost;
+    const sanitizedHost = host
+      ? encodeURIComponent(String(host))
+      : encodeURIComponent(Buffer.from(`${cleanShopDomain}/admin`).toString('base64'));
+    const shopifyAdminUrl = `https://${cleanShopDomain}/admin/apps/${encodeURIComponent(clientId)}?host=${sanitizedHost}`;
 
     return res.redirect(shopifyAdminUrl);
   } catch (error) {
-    console.error('[shopifyController] Callback Fatal Error:', error);
-    return res.status(500).send('OAuth callback processing failed: ' + error.message);
+    console.error('[shopifyController] Callback Fatal Error:', error.message);
+    return res.status(500).send('OAuth callback processing failed. Please close this window and try again.');
   }
 };
 
-// 3. STOREFRONT CHAT: 100% Dynamic Tenant Resolution + Unified Inbox Sync
+// =========================================================================
+// 3. STOREFRONT CHAT: Strict Normalized Exact-Domain Tenant Isolation
+// =========================================================================
 export const handleStorefrontChat = async (req, res) => {
+  let conv = null;
+
   try {
-    const { 
-      message, 
-      shop, 
-      org_id, 
-      image, 
-      audio, 
-      session_id, 
-      customer_name, 
-      conversationHistory = [] 
-    } = req.body;
+    const {
+      message,
+      shop,
+      image,
+      audio,
+      session_id,
+      customer_name,
+      conversationHistory = []
+    } = req.body || {};
 
-    console.log('[shopifyController] Incoming chat from shop:', shop, 'raw org_id:', org_id);
-
-    // FIX: Sanitize org_id so that string "undefined" or "null" is treated as null
-    let targetOrgId = (org_id && org_id !== 'undefined' && org_id !== 'null') ? org_id : null;
-
-    // A. Dynamic Org Resolution from Shopify Store Domain
-    if (!targetOrgId && shop) {
-      const cleanShop = shop.replace(/^https?:\/\//, '').replace(/\/$/, '').trim().toLowerCase();
-      const baseDomain = cleanShop.replace('.myshopify.com', '');
-
-      const { data: integ, error: integErr } = await supabase
-        .from('integrations')
-        .select('org_id')
-        .eq('platform', 'shopify')
-        .or(`page_id.eq.${cleanShop},page_id.like.%${baseDomain}%`)
-        .maybeSingle();
-
-      if (integ?.org_id) {
-        targetOrgId = integ.org_id;
-        console.log('[shopifyController] Successfully resolved Org ID from domain:', targetOrgId);
-      }
+    const cleanMessage = typeof message === 'string' ? message.trim() : '';
+    if (!cleanMessage && !image && !audio) {
+      return res.status(400).json({ success: false, reply: 'Message content is required.' });
+    }
+    if (cleanMessage.length > 2000) {
+      return res.status(400).json({ success: false, reply: 'Message is too long.' });
     }
 
-    // B. Dev/Preview Fallback: Auto-pick active shopify store if domain doesn't match
-    if (!targetOrgId) {
-      const { data: fallbackInteg } = await supabase
-        .from('integrations')
-        .select('org_id')
-        .eq('platform', 'shopify')
-        .limit(1)
-        .maybeSingle();
-
-      if (fallbackInteg?.org_id) {
-        targetOrgId = fallbackInteg.org_id;
-        console.log('[shopifyController] Using Fallback Org ID:', targetOrgId);
-      }
-    }
-
-    if (!targetOrgId) {
-      console.warn(`[shopifyController] Unregistered storefront request from shop: ${shop}`);
+    // Strict tenant resolution ONLY from normalized exact .myshopify.com domain
+    // NEVER trust req.body.org_id, NO wildcard .like., NO limit(1) cross-tenant fallback
+    const cleanShop = shopifyService.normalizeShopifyDomain(shop);
+    if (!cleanShop) {
       return res.status(200).json({
         success: false,
-        reply: "This store has not configured the AI Assistant yet. Please connect your store from the Grow Dashboard."
+        reply: 'This store has not configured the AI Assistant yet. Please connect your store from the Grow Dashboard.'
       });
     }
 
-    // // B. Check & Increment Shopify Message Usage Limit
+    const { data: integ } = await supabase
+      .from('integrations')
+      .select('org_id, status, is_connected')
+      .eq('platform', 'shopify')
+      .eq('page_id', cleanShop)
+      .maybeSingle();
+
+    if (!integ?.org_id || integ.is_connected === false || integ.status === 'disconnected') {
+      console.warn(`[shopifyController] Unregistered or disconnected storefront shop: ${cleanShop}`);
+      return res.status(200).json({
+        success: false,
+        reply: 'This store has not configured the AI Assistant yet. Please connect your store from the Grow Dashboard.'
+      });
+    }
+
+    const targetOrgId = integ.org_id;
+
+    // Check & Increment Shopify Message Usage Limit
     const usage = await checkAndIncrementShopifyUsage(targetOrgId);
     if (!usage.allowed) {
       return res.status(200).json({
         success: true,
-        reply: "This store has reached its AI message limit for the current billing cycle. Please upgrade your plan.",
+        reply: 'This store has reached its AI message limit for the current billing cycle. Please upgrade your plan.',
         handover: true
       });
     }
 
-    // // C. Unified Inbox Integration (Sync Visitor & Conversation)
-    const visitorId = session_id || req.ip || `shopify_guest_${Date.now()}`;
-    const displayName = customer_name || `Shopify Visitor (${visitorId.slice(-4)})`;
+    // Unified Inbox Integration (Sync Visitor & Conversation)
+    const visitorId = String(session_id || req.ip || `shopify_guest_${Date.now()}`).slice(0, 128);
+    const displayName = String(customer_name || `Shopify Visitor (${visitorId.slice(-4)})`).slice(0, 100);
 
-    let conv = null;
     const { data: existingConv } = await supabase
       .from('conversations')
       .select('id, ai_active')
@@ -301,79 +542,77 @@ export const handleStorefrontChat = async (req, res) => {
           customer_name: displayName,
           customer_identifier: visitorId,
           channel: 'shopify',
-          last_message: message || 'Attachment',
+          last_message: cleanMessage || 'Attachment',
           status: 'open',
           message_count: 0,
           updated_at: new Date().toISOString()
         })
-        .select()
+        .select('id, ai_active')
         .single();
 
       if (convErr) {
-        console.error('[shopifyController] Failed to create conversation in Supabase:', convErr);
+        console.error('[shopifyController] Failed to create conversation:', convErr.message);
       }
       conv = newConv;
     }
 
-    // // Save Customer Incoming Message
     if (conv?.id) {
       await supabase.from('messages').insert({
-  conversation_id: conv.id,
-  org_id: targetOrgId,            // <--- এই লাইনটি যোগ করুন
-  sender: 'customer',
-  content: message || '',
-  image_url: image || null,
-  created_at: new Date().toISOString()
-})
+        conversation_id: conv.id,
+        org_id: targetOrgId,
+        sender: 'customer',
+        content: cleanMessage,
+        image_url: image || null,
+        created_at: new Date().toISOString()
+      });
     }
 
-    // // Check if Human Agent Paused AI for this conversation
     if (conv && conv.ai_active === false) {
-      console.log('[AI PAUSED] Bot is paused by human agent. Skipping bot reply.');
       return res.status(200).json({
-        conversation_id: conv?.id,
+        conversation_id: conv?.id || null,
         success: true,
         reply: null,
         handover: true
       });
     }
 
-    // // Fetch Recent Chat History for Context (if not provided by widget)
-    let finalHistory = conversationHistory;
-    if ((!finalHistory || finalHistory.length === 0) && conv?.id) {
+    let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-10) : [];
+    if (finalHistory.length === 0 && conv?.id) {
       const { data: dbHistory } = await supabase
         .from('messages')
         .select('sender, content')
         .eq('conversation_id', conv.id)
+        .eq('org_id', targetOrgId)
         .order('created_at', { ascending: false })
         .limit(10);
 
-      finalHistory = (dbHistory || []).reverse().map(m => ({
+      finalHistory = (dbHistory || []).reverse().map((m) => ({
         direction: m.sender === 'customer' ? 'incoming' : 'outgoing',
         message: m.content
       }));
     }
 
-    // // D. Delegate to AI Agent Service
     const aiResponse = await handleCustomerMessage({
-      customerMessage: message,
+      customerMessage: cleanMessage,
       orgId: targetOrgId,
       conversationHistory: finalHistory,
       imageUrl: image || null,
       audioUrl: audio || null
     });
 
-    const replyText = typeof aiResponse === 'string' ? aiResponse : (aiResponse?.reply || "Hello! How can I assist you today?");
+    const replyText =
+      typeof aiResponse === 'string'
+        ? aiResponse
+        : aiResponse?.reply || 'Hello! How can I assist you today?';
 
-    // // Save Bot Response to Unified Inbox
     if (conv?.id && replyText) {
       await supabase.from('messages').insert({
-  conversation_id: conv.id,
-  org_id: targetOrgId,            // <--- এই লাইনটি যোগ করুন
-  sender: 'bot',
-  content: replyText,
-  created_at: new Date().toISOString()
-})
+        conversation_id: conv.id,
+        org_id: targetOrgId,
+        sender: 'bot',
+        content: replyText,
+        created_at: new Date().toISOString()
+      });
 
       await supabase
         .from('conversations')
@@ -381,228 +620,327 @@ export const handleStorefrontChat = async (req, res) => {
           last_message: replyText,
           updated_at: new Date().toISOString()
         })
-        .eq('id', conv.id);
+        .eq('id', conv.id)
+        .eq('org_id', targetOrgId);
     }
 
-  return res.status(200).json({
-  success: true,
-  reply: replyText,
-  conversation_id: conv?.id, // <--- এই লাইনটি যোগ করুন
-  orderData: aiResponse?.orderData || null,
-  imageUrl: aiResponse?.imageUrl || null,
-  handover: Boolean(aiResponse?.handover)
-});
+    return res.status(200).json({
+      success: true,
+      reply: replyText,
+      conversation_id: conv?.id || null,
+      orderData: aiResponse?.orderData || null,
+      imageUrl: aiResponse?.imageUrl || null,
+      handover: Boolean(aiResponse?.handover)
+    });
   } catch (error) {
-    console.error('[shopifyController] handleStorefrontChat Fatal Error:', error);
+    console.error('[shopifyController] handleStorefrontChat Fatal Error:', error.message);
     return res.status(200).json({
       success: false,
-      reply: "We are currently experiencing technical difficulties. Please try again in a moment.",
-      conversation_id: conv?.id    // <--- শুধু এই লাইনটি যোগ করুন
+      reply: 'We are currently experiencing technical difficulties. Please try again in a moment.',
+      conversation_id: conv?.id || null
     });
   }
 };
+
 // =========================================================================
-// 4. SHOPIFY WEBHOOK RECEIVER (REAL-TIME AUTO SYNC)
+// 4. SHOPIFY WEBHOOK RECEIVER (Timing-Safe HMAC + Consistent Embedding Format)
 // =========================================================================
-// 4. SHOPIFY WEBHOOK RECEIVER (REAL-TIME AUTO SYNC)
 export const handleShopifyWebhook = async (req, res) => {
-  // 1. Strict Shopify HMAC Signature Verification
   const hmacHeader = req.headers['x-shopify-hmac-sha256'];
   const secret = process.env.SHOPIFY_API_SECRET || process.env.SHOPIFY_CLIENT_SECRET;
 
-  if (!hmacHeader || !secret) {
+  if (!hmacHeader || typeof hmacHeader !== 'string' || !secret) {
     return res.status(401).send('Missing HMAC signature or secret');
   }
 
-  // Calculate HMAC using rawBody captured in server.js
-  const rawBody = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body);
-  const generatedHash = crypto
-    .createHmac('sha256', secret)
-    .update(rawBody, 'utf8')
-    .digest('base64');
+  if (!req.rawBody) {
+    return res.status(401).send('Missing raw webhook body');
+  }
+  const rawBody = Buffer.from(req.rawBody);
+  const generatedHash = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');
 
-  if (generatedHash !== hmacHeader) {
-    console.warn('[Webhook] HMAC verification failed: invalid signature');
+  const sigBuf = Buffer.from(hmacHeader, 'utf8');
+  const expBuf = Buffer.from(generatedHash, 'utf8');
+
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    console.warn('[Webhook] Shopify HMAC verification failed');
     return res.status(401).send('HMAC signature mismatch');
   }
 
-  // Signature valid hole instant 200 return hobe
   res.status(200).send('Webhook Verified & Received');
 
-    try {
-        const topic = req.headers['x-shopify-topic'];
-        const shop = req.headers['x-shopify-shop-domain'];
-        const product = req.body;
+  try {
+    const topic = req.headers['x-shopify-topic'];
+    const cleanShop = shopifyService.normalizeShopifyDomain(req.headers['x-shopify-shop-domain']);
+    const product = req.body;
 
-        if (!shop || !topic || !product) return;
+    if (!cleanShop || !topic || !product) return;
 
-        // Find which Org ID this shop belongs to
-        const { data: integration } = await supabase
-            .from('integrations')
-            .select('org_id')
-            .eq('platform', 'shopify')
-            .ilike('page_id', shop) // page_id holds the shop_domain in your schema
-            .maybeSingle();
+    const { data: integration } = await supabase
+      .from('integrations')
+      .select('org_id, status, is_connected')
+      .eq('platform', 'shopify')
+      .eq('page_id', cleanShop)
+      .maybeSingle();
 
-        if (!integration) return;
-        const orgId = integration.org_id;
-
-        if (topic === 'products/create' || topic === 'products/update') {
-          const productData = {
-                    org_id: orgId,
-                    name: product.title,
-                    description: product.body_html ? product.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
-                    price: Number(product.variants?.[0]?.price) || 0,
-                    image_url: product.images?.[0]?.src || null,
-                    stock_status: (product.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
-                    shopify_product_id: String(product.id)
-                };
-
-            const textToEmbed = buildProductEmbeddingText(productData);
-            const embedding = await generateEmbedding(textToEmbed);
-
-            await supabase.from('products').upsert({
-                ...productData,
-                embedding: embedding ? JSON.stringify(embedding) : null
-            }, { onConflict: 'org_id, shopify_product_id' });
-
-            console.log(`✅ [SHOPIFY WEBHOOK] Product Auto-Synced: ${product.title}`);
-
-        } else if (topic === 'products/delete') {
-            await supabase.from('products')
-                .delete()
-                .eq('org_id', orgId)
-                .eq('shopify_product_id', String(product.id));
-
-            console.log(`🗑️ [SHOPIFY WEBHOOK] Product Auto-Deleted: ${product.id}`);
-        }
-    } catch (err) {
-        console.error('❌ [SHOPIFY WEBHOOK ERROR]:', err.message);
+    if (!integration?.org_id || integration.is_connected === false || integration.status === 'disconnected') {
+      return;
     }
+    const orgId = integration.org_id;
+
+    if (topic === 'products/create' || topic === 'products/update') {
+      const productData = {
+        org_id: orgId,
+        name: product.title,
+        description: product.body_html ? product.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
+        price: Number(product.variants?.[0]?.price) || 0,
+        image_url: product.images?.[0]?.src || null,
+        stock_status: (product.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
+        shopify_product_id: String(product.id)
+      };
+
+      const textToEmbed = buildProductEmbeddingText(productData);
+      const embedding = await generateEmbedding(textToEmbed);
+
+     const { error: prodErr } = await supabase.from('products').upsert(
+        {
+          ...productData,
+          embedding: normalizeEmbedding(embedding)
+        },
+        { onConflict: 'org_id,shopify_product_id' }
+      );
+      if (prodErr) {
+        console.error('[SHOPIFY WEBHOOK] Product upsert error:', prodErr.message);
+      } else {
+        console.log(`[SHOPIFY WEBHOOK] Product Auto-Synced: ${product.title}`);
+      }
+    } else if (topic === 'products/delete') {
+      await supabase
+        .from('products')
+        .delete()
+        .eq('org_id', orgId)
+        .eq('shopify_product_id', String(product.id));
+
+      console.log(`[SHOPIFY WEBHOOK] Product Auto-Deleted: ${product.id}`);
+    }
+  } catch (err) {
+    console.error('[SHOPIFY WEBHOOK ERROR]:', err.message);
+  }
 };
 
-// 5. SHOPIFY BILLING APPROVAL CALLBACK
+// =========================================================================
+// 5. SHOPIFY BILLING APPROVAL CALLBACK (Signed Redis State + Live Charge Verification)
+// =========================================================================
 export const handleShopifyBillingCallback = async (req, res) => {
+  const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/+$/, '');
+
   try {
-    const { charge_id, workspace_id, plan } = req.query;
-    const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/$/, '');
+    const { charge_id, billing_state } = req.query;
+    const cleanChargeId = String(charge_id || '').trim();
 
-    console.log("👉 [Billing Callback Hit]:", { charge_id, workspace_id, plan });
-
-    if (!workspace_id) {
+    if (!/^\d+$/.test(cleanChargeId) || !billing_state) {
+      console.warn('[Shopify Billing Callback] Missing or invalid charge_id / billing_state');
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
-    const rawPlan = (plan || "Grow Pro").toLowerCase();
-    let planName = "Grow Pro";
-    let messageLimit = 2000;
-
-    if (rawPlan.includes("unlimited") || rawPlan.includes("60")) {
-      planName = "Grow Unlimited";
-      messageLimit = 10000;
-    } else if (rawPlan.includes("premium") || rawPlan.includes("30")) {
-      planName = "Grow Premium";
-      messageLimit = 5000;
-    } else if (rawPlan.includes("pro") || rawPlan.includes("15")) {
-      planName = "Grow Pro";
-      messageLimit = 2000;
+    const stateData = verifyStateSignature(String(billing_state));
+    if (!stateData || stateData.t !== 'shopify_billing') {
+      console.warn('[Shopify Billing Callback] Invalid or expired billing_state');
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
-    const { data, error } = await supabase
-      .from("billing_accounts")
-      .update({
-        shopify_plan: planName,
-        shopify_status: "active",
-        shopify_charge_id: String(charge_id || ""),
-        shopify_messages_limit: messageLimit,
-        shopify_messages_used: 0,
-        updated_at: new Date().toISOString()
-      })
-      .eq("org_id", workspace_id)
-      .select();
+    const stateRedisKey = `shopify:billing:used:${stateData.n}`;
+    if (await isKeyConsumed(stateRedisKey)) {
+      console.warn('[Shopify Billing Callback] Replayed billing_state blocked');
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
+    }
 
-    if (error) {
-      console.error("❌ DB Update Error:", error);
+    const { o: workspaceId, planKey } = stateData;
+    const planConfig = SHOPIFY_PLANS[planKey];
+    if (!workspaceId || !planConfig) {
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
+    }
+
+    // Fetch store's Shopify credentials from DB
+    const { data: integration } = await supabase
+      .from('integrations')
+      .select('access_token, page_id, credentials')
+      .eq('platform', 'shopify')
+      .eq('org_id', workspaceId)
+      .maybeSingle();
+
+    const shopDomain = shopifyService.normalizeShopifyDomain(integration?.page_id);
+    const rawToken = integration?.access_token || integration?.credentials?.access_token;
+
+    if (!shopDomain || !rawToken) {
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
+    }
+
+    // Live verification against Shopify Admin GraphQL API
+    const subscription = await shopifyService.verifyShopifySubscriptionCharge(
+      shopDomain,
+      rawToken,
+      cleanChargeId
+    );
+
+    const allowTestCharges = process.env.SHOPIFY_BILLING_TEST_MODE === 'true';
+    const isTestChargeDisallowed = subscription?.test && !allowTestCharges;
+
+    if (
+      !subscription ||
+      subscription.status !== 'ACTIVE' ||
+      subscription.currencyCode !== 'USD' ||
+      subscription.amount < planConfig.price ||
+      isTestChargeDisallowed
+    ) {
+      console.warn('[Shopify Billing Callback] Charge verification failed:', {
+        workspaceId,
+        chargeId: cleanChargeId,
+        status: subscription?.status,
+        amount: subscription?.amount,
+        expectedPrice: planConfig.price,
+        test: subscription?.test
+      });
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
+    }
+
+    // Atomically lock both billing_state nonce and charge_id in Redis to prevent replay
+    const stateLocked = await consumeKeyOnce(
+      stateRedisKey,
+      Math.max(stateData.exp - Date.now(), 60_000)
+    );
+    const chargeLocked = await consumeKeyOnce(
+      `shopify:billing:charge:${cleanChargeId}`,
+      CHARGE_REPLAY_TTL_MS
+    );
+
+    if (!stateLocked || !chargeLocked) {
+      console.warn('[Shopify Billing Callback] Duplicate charge/state replay blocked:', cleanChargeId);
+      return res.redirect(`${frontendUrl}/settings?billing=failed`);
+    }
+
+    // Upsert / Update billing_accounts safely (works even if row didn't exist yet)
+    const { data: existingBilling } = await supabase
+      .from('billing_accounts')
+      .select('org_id')
+      .eq('org_id', workspaceId)
+      .maybeSingle();
+
+    const nowIso = new Date().toISOString();
+    let dbError;
+
+    if (existingBilling) {
+      const { error } = await supabase
+        .from('billing_accounts')
+        .update({
+          shopify_plan: planConfig.name,
+          shopify_status: 'active',
+          shopify_charge_id: cleanChargeId,
+          shopify_messages_limit: planConfig.limit,
+          shopify_messages_used: 0,
+          updated_at: nowIso
+        })
+        .eq('org_id', workspaceId);
+      dbError = error;
+    } else {
+      const { error } = await supabase.from('billing_accounts').insert({
+        org_id: workspaceId,
+        workspace_id: workspaceId,
+        meta_plan: 'Grow Free',
+        meta_status: 'active',
+        meta_customers_limit: 10,
+        meta_customers_used: 0,
+        shopify_plan: planConfig.name,
+        shopify_status: 'active',
+        shopify_charge_id: cleanChargeId,
+        shopify_messages_limit: planConfig.limit,
+        shopify_messages_used: 0,
+        updated_at: nowIso
+      });
+      dbError = error;
+    }
+
+    if (dbError) {
+      console.error('[Shopify Billing Callback] DB Update Error:', dbError.message);
       return res.redirect(`${frontendUrl}/settings?billing=error`);
     }
 
-    console.log("✅ Plan Updated to:", planName, data);
+    console.log(`[Shopify Billing] Verified & upgraded org ${workspaceId} to ${planConfig.name}`);
     return res.redirect(`${frontendUrl}/settings?billing=success`);
   } catch (error) {
-    console.error("❌ Callback Fatal Error:", error);
-    const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/$/, '');
+    console.error('[Shopify Billing Callback] Fatal Error:', error.message);
     return res.redirect(`${frontendUrl}/settings?billing=failed`);
   }
 };
-// 6. CREATE SHOPIFY RECURRING SUBSCRIPTION
+
+// =========================================================================
+// 6. CREATE SHOPIFY RECURRING SUBSCRIPTION (Server-Side Pricing + Verified Org)
+// =========================================================================
 export const createShopifyBillingSubscription = async (req, res) => {
   try {
-    const workspaceId =
-      req.headers["x-workspace-id"] ||
-      req.user?.org_id ||
-      req.user?.id ||
-      req.user?.userId;
-
-    const { planName, plan, price } = req.body;
-    const targetPlan = (plan || planName || "").toLowerCase();
-
-    if (!targetPlan) {
-      return res.status(400).json({
+    // Strictly trust authMiddleware's verified req.orgId (NEVER x-workspace-id or req.user.id)
+    const workspaceId = req.orgId || req.user?.org_id;
+    if (!workspaceId) {
+      return res.status(403).json({
         success: false,
-        error: "Plan name is required."
+        error: 'Unauthorized: Organization not found.'
       });
     }
 
-   // Fetch active Shopify credentials
+    const { planName, plan } = req.body || {};
+    const planConfig = resolveShopifyPlan(plan || planName);
+
+    if (!planConfig) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid Shopify plan selected.'
+      });
+    }
+
     const { data: integration, error } = await supabase
-      .from("integrations")
-      .select("access_token, page_id, metadata")
-      .eq("platform", "shopify")
-      .eq("org_id", workspaceId)
+      .from('integrations')
+      .select('access_token, page_id, credentials')
+      .eq('platform', 'shopify')
+      .eq('org_id', workspaceId)
       .maybeSingle();
 
     if (error) {
-      console.error("[Shopify Billing] DB Error:", error.message);
+      console.error('[Shopify Billing] DB Error:', error.message);
     }
 
     if (!integration) {
       return res.status(400).json({
         success: false,
-        error: "Shopify store is not connected to this workspace."
+        error: 'Shopify store is not connected to this workspace.'
       });
     }
 
-    // Since shop domain is stored in page_id column based on your table
-    const shopDomain = integration.page_id;
-    const raw = integration.access_token || integration.metadata?.access_token;
-    const accessToken = raw ? decryptToken(raw) : null;
+    const shopDomain = shopifyService.normalizeShopifyDomain(integration.page_id);
+    const rawToken = integration.access_token || integration.credentials?.access_token;
 
-
-    
-    if (!shopDomain || !accessToken) {
+    if (!shopDomain || !rawToken) {
       return res.status(400).json({
         success: false,
-        error: "Shopify store credentials missing in database."
+        error: 'Shopify store credentials missing in database.'
       });
     }
 
-    const backendUrl = process.env.BACKEND_URL || "https://api.growcorebot.com";
-    const returnUrl = `${backendUrl}/api/v1/shopify/billing/callback?workspace_id=${workspaceId}&plan=${targetPlan}`;
+    const returnUrl = buildSignedBillingReturnUrl(workspaceId, planConfig);
 
     const confirmationUrl = await shopifyService.createShopifySubscription(
       shopDomain,
-      accessToken,
-      targetPlan,
-      price || 15,
+      rawToken,
+      planConfig.name,
+      planConfig.price,
       returnUrl
     );
 
     return res.status(200).json({ success: true, confirmationUrl });
   } catch (error) {
-    console.error("Shopify Billing Controller Error:", error);
+    console.error('[Shopify Billing Controller Error]:', error.message);
     return res.status(500).json({
       success: false,
-      error: error.message || "Internal server error."
+      error: 'Failed to create Shopify subscription.'
     });
   }
 };

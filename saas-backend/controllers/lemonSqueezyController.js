@@ -1,25 +1,70 @@
+import crypto from 'node:crypto';
 import { createLemonSqueezyCheckout } from '../services/lemonSqueezyService.js';
 import { supabase } from '../config/supabase.js';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function verifyLemonSqueezySignature(req) {
+    const secret = process.env.LEMON_SQUEEZY_WEBHOOK_SECRET;
+    const signature = req.headers['x-signature'];
+
+    if (!secret || !signature || typeof signature !== 'string') {
+        return false;
+    }
+
+    const rawPayload = req.rawBody
+        ? Buffer.from(req.rawBody)
+        : Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+
+    const digest = crypto
+        .createHmac('sha256', secret)
+        .update(rawPayload)
+        .digest('hex');
+
+    const sigBuf = Buffer.from(signature.trim(), 'utf8');
+    const digestBuf = Buffer.from(digest, 'utf8');
+
+    if (sigBuf.length !== digestBuf.length) {
+        return false;
+    }
+
+    return crypto.timingSafeEqual(sigBuf, digestBuf);
+}
+
 export const createCheckoutSession = async (req, res) => {
     try {
-        const { plan, planName, workspaceId } = req.body;
+        const { plan, planName } = req.body;
         const requestedPlan = plan || planName;
 
-        // 1. Robust Org ID extraction (Strict multi-tenant fallback)
-        let activeWorkspaceId = req.user?.org_id || req.orgId || req.headers['x-workspace-id'] || workspaceId;
-        
-        // If org_id is still missing, resolve from organization_members via user.id
+        // SECURITY FIX: Never trust req.body.workspaceId or raw headers.
+        // authenticateToken already validates x-workspace-id against organization_members.
+        let activeWorkspaceId = req.orgId || req.user?.org_id || null;
+
         if (!activeWorkspaceId && req.user?.id) {
             const { data: member } = await supabase
                 .from('organization_members')
                 .select('org_id')
                 .eq('user_id', req.user.id)
+                .order('created_at', { ascending: true })
+                .limit(1)
                 .maybeSingle();
-            activeWorkspaceId = member?.org_id;
+            activeWorkspaceId = member?.org_id || null;
         }
 
-        const userEmail = req.user?.email || req.body.email || 'customer@example.com';
+        if (!activeWorkspaceId) {
+            return res.status(401).json({
+                success: false,
+                error: 'Unauthorized: Valid workspace not found.'
+            });
+        }
+
+        const userEmail = req.user?.email;
+        if (!userEmail) {
+            return res.status(401).json({
+                success: false,
+                error: 'Unauthorized: Verified user email is required.'
+            });
+        }
 
         if (!requestedPlan) {
             return res.status(400).json({
@@ -28,7 +73,7 @@ export const createCheckoutSession = async (req, res) => {
             });
         }
 
-        const normalizedPlan = requestedPlan.toLowerCase();
+        const normalizedPlan = String(requestedPlan).toLowerCase();
 
         let variantId;
         if (normalizedPlan.includes('pro')) {
@@ -65,59 +110,27 @@ export const createCheckoutSession = async (req, res) => {
             url: checkoutUrl
         });
     } catch (error) {
-        console.error('[Lemon Squeezy Checkout Controller Error]:', error);
+        console.error('[Lemon Squeezy Checkout Controller Error]:', error.message);
         return res.status(500).json({
             success: false,
-            error: error.message || 'Internal server error.'
+            error: 'Internal server error.'
         });
     }
 };
 
-// LEMON SQUEEZY WEBHOOK HANDLER (ENTERPRISE AUTOMATED)
+// LEMON SQUEEZY WEBHOOK HANDLER (ENTERPRISE HMAC-VERIFIED)
 export const handleLemonSqueezyWebhook = async (req, res) => {
     try {
+        // 1. CRITICAL SECURITY: Verify Lemon Squeezy HMAC-SHA256 signature
+        if (!verifyLemonSqueezySignature(req)) {
+            console.warn('[SECURITY] Rejected forged Lemon Squeezy webhook (invalid X-Signature).');
+            return res.status(401).json({ success: false, error: 'Invalid webhook signature.' });
+        }
+
         const event = req.body;
         const eventName = event?.meta?.event_name;
 
-        console.log(`[Lemon Squeezy Webhook] Received event: ${eventName}`);
-
-        // 1. Extract metadata & IDs
-        const customData = event?.meta?.custom_data || {};
-        let workspaceId = customData.workspace_id || customData.org_id;
-        const subscriptionId = event?.data?.id ? String(event.data.id) : null;
-        const orderId = String(
-            event?.data?.attributes?.order_id ||
-            event?.data?.attributes?.first_subscription_item?.order_id ||
-            event?.data?.attributes?.order_number ||
-            ""
-        );
-        const renewsAt = event?.data?.attributes?.renews_at || null;
-        const rawStatus = (event?.data?.attributes?.status || 'active').toLowerCase();
-
-        // 2. Fallback: If custom_data is missing on recurring events, lookup via subscription ID
-        if (!workspaceId && subscriptionId) {
-            const { data: existingAccount } = await supabase
-                .from('billing_accounts')
-                .select('org_id')
-                .eq('meta_subscription_id', subscriptionId)
-                .maybeSingle();
-
-            if (existingAccount?.org_id) {
-                workspaceId = existingAccount.org_id;
-                console.log(`[Lemon Squeezy Webhook] Resolved workspaceId ${workspaceId} from existing subscription record.`);
-            }
-        }
-
-        const planName = customData.plan_name || event?.data?.attributes?.product_name || 'Grow Pro';
-        const normalizedPlan = planName.toLowerCase();
-
-        // 3. Dynamic customer limits
-        let customerLimit = 500;
-        if (normalizedPlan.includes('unlimited')) {
-            customerLimit = 5000;
-        } else if (normalizedPlan.includes('premium')) {
-            customerLimit = 1200;
-        }
+        console.log(`[Lemon Squeezy Webhook] Verified event: ${eventName}`);
 
         const validEvents = [
             'subscription_created',
@@ -130,27 +143,89 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
         ];
 
         if (!validEvents.includes(eventName)) {
-            console.log(`[Ignored] Event '${eventName}' is not actively tracked.`);
             return res.status(200).json({ success: true, message: 'Event ignored.' });
         }
 
-        if (!workspaceId || workspaceId === 'default_workspace') {
-            console.warn('[Warning] No valid workspace ID found in custom_data or database. Webhook update skipped.');
-            return res.status(200).json({ success: true, message: 'No target workspace identified.' });
+        // 2. Extract metadata & IDs
+        const customData = event?.meta?.custom_data || {};
+        const attrs = event?.data?.attributes || {};
+        let workspaceId = customData.workspace_id || customData.org_id || null;
+        const subscriptionId = event?.data?.id ? String(event.data.id) : null;
+        const orderId = String(
+            attrs.order_id ||
+            attrs.first_subscription_item?.order_id ||
+            attrs.order_number ||
+            ''
+        );
+        const renewsAt = attrs.renews_at || null;
+        const rawStatus = String(attrs.status || 'active').toLowerCase();
+
+        // 3. Fallback: Lookup via subscription ID on recurring events
+        if (!workspaceId && subscriptionId) {
+            const { data: existingAccount } = await supabase
+                .from('billing_accounts')
+                .select('org_id')
+                .eq('meta_subscription_id', subscriptionId)
+                .maybeSingle();
+
+            if (existingAccount?.org_id) {
+                workspaceId = existingAccount.org_id;
+            }
         }
 
-        let targetPlan = planName;
-        let targetStatus = 'active'; // Default active on valid payment
-        let targetLimit = customerLimit;
+        // SECURITY FIX: Validate UUID before using in PostgREST .or() filter
+        if (!workspaceId || typeof workspaceId !== 'string' || !UUID_REGEX.test(workspaceId)) {
+            console.warn('[Warning] Missing or invalid workspace UUID in Lemon Squeezy webhook.');
+            return res.status(200).json({ success: true, message: 'No valid target workspace identified.' });
+        }
 
-        // 4. Strict Status Normalization (Fixes "paid" not becoming "active")
+        // 4. Authoritative Plan & Limit Resolution (Prefer variant_id over custom_data)
+        const eventVariantId = String(
+            attrs.variant_id ||
+            attrs.first_order_item?.variant_id ||
+            attrs.first_subscription_item?.variant_id ||
+            ''
+        );
+
+        let targetPlan = attrs.product_name || customData.plan_name || 'Grow Pro';
+        let targetLimit = 500;
+
+        if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_UNLIMITED_VARIANT_ID)) {
+            targetPlan = 'Grow Unlimited';
+            targetLimit = 5000;
+        } else if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_PREMIUM_VARIANT_ID)) {
+            targetPlan = 'Grow Premium';
+            targetLimit = 1200;
+        } else if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_PRO_VARIANT_ID)) {
+            targetPlan = 'Grow Pro';
+            targetLimit = 500;
+        } else {
+            const normalizedPlan = String(targetPlan).toLowerCase();
+            if (normalizedPlan.includes('unlimited')) {
+                targetLimit = 5000;
+            } else if (normalizedPlan.includes('premium')) {
+                targetLimit = 1200;
+            }
+        }
+
+        // 5. Strict Status Normalization
+        let targetStatus = 'active';
         if (['paid', 'active', 'on_trial', 'trialing'].includes(rawStatus)) {
             targetStatus = 'active';
-        } else if (eventName === 'subscription_cancelled' || eventName === 'subscription_expired' || rawStatus === 'cancelled' || rawStatus === 'expired') {
+        } else if (
+            eventName === 'subscription_cancelled' ||
+            eventName === 'subscription_expired' ||
+            rawStatus === 'cancelled' ||
+            rawStatus === 'expired'
+        ) {
             targetPlan = 'Grow Free';
             targetStatus = 'canceled';
             targetLimit = 50;
-        } else if (eventName === 'subscription_payment_failed' || rawStatus === 'past_due' || rawStatus === 'unpaid') {
+        } else if (
+            eventName === 'subscription_payment_failed' ||
+            rawStatus === 'past_due' ||
+            rawStatus === 'unpaid'
+        ) {
             targetStatus = 'past_due';
         }
 
@@ -158,18 +233,21 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             meta_plan: targetPlan,
             meta_status: targetStatus,
             meta_customers_limit: targetLimit,
-            meta_subscription_id: subscriptionId || "",
-            meta_payment_id: orderId || "",
+            meta_subscription_id: subscriptionId || '',
+            meta_payment_id: orderId || '',
             meta_renews_at: renewsAt,
             updated_at: new Date().toISOString()
         };
 
-        // Reset usage counter on new subscription or successful billing cycle
-        if (eventName === 'subscription_payment_success' || eventName === 'subscription_created' || eventName === 'order_created') {
+        if (
+            eventName === 'subscription_payment_success' ||
+            eventName === 'subscription_created' ||
+            eventName === 'order_created'
+        ) {
             updatePayload.meta_customers_used = 0;
         }
 
-        // 5. Database Upsert/Update by matching org_id or workspace_id
+        // 6. Database Upsert/Update
         const { data: existingRecord } = await supabase
             .from('billing_accounts')
             .select('id')
@@ -195,15 +273,14 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
         }
 
         if (dbResult.error) {
-            console.error('[Supabase DB Error] Failed to update billing accounts:', dbResult.error);
-            return res.status(500).json({ success: false, error: dbResult.error.message });
+            console.error('[Supabase DB Error] Failed to update billing accounts:', dbResult.error.message);
+            return res.status(500).json({ success: false, error: 'Database update failed.' });
         }
 
-        console.log(`[Success] Billing successfully activated for workspace: ${workspaceId} | Status: ${targetStatus} | Plan: ${targetPlan}`);
+        console.log(`[Success] Billing updated for workspace: ${workspaceId} | Status: ${targetStatus} | Plan: ${targetPlan}`);
         return res.status(200).json({ success: true, message: 'Billing updated successfully.' });
-
     } catch (error) {
-        console.error('[Webhook Error] Processing failed:', error);
+        console.error('[Webhook Error] Processing failed:', error.message);
         return res.status(500).json({ success: false, error: 'Internal Server Error' });
     }
 };

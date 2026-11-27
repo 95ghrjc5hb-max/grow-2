@@ -29,10 +29,10 @@ router.get("/ai-agent/models", settingsController.getAvailableModels);
 // -- Team & Escalations --
 router.get("/team", settingsController.listTeamMembers);
 router.post("/team/invite", settingsController.inviteTeamMember);
-router.patch("/team/:memberId", settingsController.updateTeamMember);
-router.delete("/team/:memberId", settingsController.removeTeamMember);
 router.get("/team/escalation-rules", settingsController.getEscalationRules);
 router.patch("/team/escalation-rules", settingsController.updateEscalationRules);
+router.patch("/team/:memberId", settingsController.updateTeamMember);
+router.delete("/team/:memberId", settingsController.removeTeamMember);
 
 // -- Integrations & Channels --
 router.get("/integrations", settingsController.listIntegrations);

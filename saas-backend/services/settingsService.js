@@ -1,35 +1,10 @@
-import crypto from "crypto";
+import crypto from "node:crypto";
 import { supabase } from "../config/supabase.js";
-import { createClient } from '@supabase/supabase-js';
-// Reused so Settings doesn't duplicate logic that already lives elsewhere.
-// If your actual exports have different names, adjust these two lines —
-// everything below only calls the functions listed in the comments.
-import * as aiAgentService from "./aiAgentService.js"; // expects: listAvailableModels()
-import * as shopifyService from "./shopifyService.js";// expects: getConnectionStatus(workspaceId), buildInstallUrl(workspaceId), disconnect(workspaceId)
-import * as metaGraphService from "./metaGraphService.js";// expects: getConnectionStatus(workspaceId, channel), buildOAuthUrl(workspaceId, channel), disconnect(workspaceId, channel)
+import { createClient } from "@supabase/supabase-js";
 
-/**
- * settingsService
- * ----------------
- * All Supabase access for the Settings area. Nothing in here trusts a
- * workspaceId that didn't come from authMiddleware — every query below
- * filters on it, so even a caller who tampers with a body payload can't
- * read or write another workspace's rows.
- *
- * Table names assumed (adjust to match your actual schema):
- *   profiles(id, workspace_id, full_name, email, phone, role, two_factor_enabled)
- *   user_sessions(id, user_id, workspace_id, browser, os, device_type, location, last_active_at, is_current)
- *   workspaces(id, name, timezone, currency, support_email)
- *   ai_agent_configs(workspace_id, model, persona, system_prompt, restricted_topics, confidence_threshold)
- *   team_members(id, workspace_id, user_id, email, full_name, role, status)
- *   escalation_rules(workspace_id, working_hours, handover_on_low_confidence,
- *                     handover_on_negative_sentiment, handover_on_refund_request, max_replies_before_handover)
- *   notification_settings(workspace_id, slack, discord)   -- jsonb columns
- *   api_keys(id, workspace_id, label, key_hash, key_prefix, key_last_four, created_at, last_used_at)
- *   webhook_logs(id, workspace_id, event, endpoint, success, status_code, created_at)
- *   billing_accounts(workspace_id, plan_name, status, renews_at, price_label, token_limit)
- *   invoices(id, workspace_id, date, amount_label, pdf_url)
- */
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const ALLOWED_PLATFORMS = new Set(["messenger", "facebook", "instagram", "whatsapp", "shopify"]);
+const ALLOWED_ASSIGNABLE_ROLES = new Set(["admin", "member", "agent", "viewer"]);
 
 class NotFoundError extends Error {
   constructor(message) {
@@ -37,33 +12,135 @@ class NotFoundError extends Error {
     this.status = 404;
   }
 }
+
 class ValidationError extends Error {
   constructor(message) {
     super(message);
     this.status = 400;
   }
 }
-// ১. আপনার হারিয়ে যাওয়া Error Handler ফাংশন
+
+class ForbiddenError extends Error {
+  constructor(message) {
+    super(message);
+    this.status = 403;
+  }
+}
+
 function assertNoError(error, context) {
   if (error) {
-    const err = new Error(`${context}: ${error.message}`);
+    console.error(`[SETTINGS SERVICE ERROR] ${context}:`, error.message);
+    const err = new Error(context);
     err.status = 500;
     throw err;
   }
 }
 
-// ২. Instant Supabase Client তৈরি করার Helper ফাংশন
+function assertSafeId(id, label = "workspaceId") {
+  const clean = String(id || "").trim();
+  if (!SAFE_ID_REGEX.test(clean)) {
+    throw new ValidationError(`Invalid ${label}.`);
+  }
+  return clean;
+}
+
+// Strict SSRF protection for Slack / Discord webhook URLs
+function validateWebhookUrl(channel, rawUrl) {
+  if (!rawUrl || !String(rawUrl).trim()) return "";
+
+  const urlStr = String(rawUrl).trim();
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new ValidationError(`Invalid ${channel} webhook URL.`);
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new ValidationError(`${channel} webhook URL must use HTTPS.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new ValidationError(`${channel} webhook URL cannot contain credentials.`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (channel === "slack") {
+    const validSlackHost = host === "hooks.slack.com" || host === "hooks.slack-gov.com";
+    if (!validSlackHost || !parsed.pathname.startsWith("/services/")) {
+      throw new ValidationError("Slack webhook URL must start with https://hooks.slack.com/services/");
+    }
+  } else if (channel === "discord") {
+    const validDiscordHost =
+      host === "discord.com" ||
+      host === "discordapp.com" ||
+      host === "canary.discord.com" ||
+      host === "ptb.discord.com";
+    if (!validDiscordHost || !parsed.pathname.startsWith("/api/webhooks/")) {
+      throw new ValidationError("Discord webhook URL must start with https://discord.com/api/webhooks/");
+    }
+  } else {
+    throw new ValidationError("Unsupported webhook channel.");
+  }
+
+  return parsed.toString();
+}
+
 const getUserSupabase = (userToken) => {
-  if (!userToken) throw new Error("Missing user token for database request");
-  
+  if (!userToken) throw new ValidationError("Missing user token for database request.");
+
   const url = process.env.SUPABASE_URL || supabase.supabaseUrl;
   const key = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_KEY || supabase.supabaseKey;
 
   return createClient(url, key, {
     global: { headers: { Authorization: `Bearer ${userToken}` } },
-    auth: { persistSession: false }
+    auth: { persistSession: false, autoRefreshToken: false }
   });
 };
+
+// Verify that actor is owner/admin before allowing team management mutations
+async function assertCanManageTeam(workspaceId, actorUserId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  if (!actorUserId) throw new ForbiddenError("Unauthorized.");
+
+  const { data: member } = await supabase
+    .from("organization_members")
+    .select("role")
+    .eq("org_id", safeOrgId)
+    .eq("user_id", actorUserId)
+    .maybeSingle();
+
+  if (member?.role) {
+    const role = String(member.role).toLowerCase();
+    if (role !== "owner" && role !== "admin") {
+      throw new ForbiddenError("Only workspace owners and admins can manage team members.");
+    }
+    return role;
+  }
+
+  // Legacy single-owner fallback ONLY if organization_members has zero rows for this org
+  const { count } = await supabase
+    .from("organization_members")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", safeOrgId);
+
+  if (!count) {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("org_id, role")
+      .eq("id", actorUserId)
+      .maybeSingle();
+
+    if (profile?.org_id === safeOrgId && String(profile.role || "").toLowerCase() === "owner") {
+      return "owner";
+    }
+  }
+
+  throw new ForbiddenError("Only workspace owners and admins can manage team members.");
+}
+
+// ---------------------------------------------------------------------------
+// General Profile
+// ---------------------------------------------------------------------------
 
 async function getProfile(userId, userToken) {
   const userSupabase = getUserSupabase(userToken);
@@ -75,47 +152,25 @@ async function getProfile(userId, userToken) {
 
   assertNoError(error, "Failed to load profile");
 
-  // SELF-HEALING: Profile row missing in Supabase -> Auto Provision on-demand
   if (!data) {
     let fallbackEmail = "";
     let fallbackName = "New User";
     let fallbackAvatar = null;
 
-    // 1. Instantly extract user identity directly from JWT token (zero latency)
     try {
-      if (userToken) {
-        const payloadBase64 = userToken.split(".")[1];
-        const payloadJson = Buffer.from(payloadBase64, "base64").toString("utf8");
-        const decoded = JSON.parse(payloadJson);
-        fallbackEmail = decoded.email || "";
+      const { data: authUser } = await supabase.auth.admin.getUserById(userId);
+      if (authUser?.user) {
+        fallbackEmail = authUser.user.email || "";
         fallbackName =
-          decoded.user_metadata?.full_name ||
-          decoded.user_metadata?.name ||
-          (decoded.email ? decoded.email.split("@")[0] : "New User");
-        fallbackAvatar = decoded.user_metadata?.avatar_url || null;
+          authUser.user.user_metadata?.full_name ||
+          authUser.user.user_metadata?.name ||
+          (authUser.user.email ? authUser.user.email.split("@")[0] : "New User");
+        fallbackAvatar = authUser.user.user_metadata?.avatar_url || null;
       }
-    } catch (tokenErr) {
-      console.warn("Token decoding failed for fallback:", tokenErr.message);
+    } catch (adminErr) {
+      console.warn("Supabase admin fallback failed:", adminErr.message);
     }
 
-    // 2. If email still not found, fetch directly via Supabase Admin API
-    if (!fallbackEmail) {
-      try {
-        const { data: authUser } = await supabase.auth.admin.getUserById(userId);
-        if (authUser?.user) {
-          fallbackEmail = authUser.user.email || "";
-          fallbackName =
-            authUser.user.user_metadata?.full_name ||
-            authUser.user.user_metadata?.name ||
-            (authUser.user.email ? authUser.user.email.split("@")[0] : "New User");
-          fallbackAvatar = authUser.user.user_metadata?.avatar_url || null;
-        }
-      } catch (adminErr) {
-        console.warn("Supabase admin fallback failed:", adminErr.message);
-      }
-    }
-
-    // 3. Upsert profile safely using Admin Client (bypassing RLS)
     const { data: createdProfile, error: createError } = await supabase
       .from("profiles")
       .upsert(
@@ -136,21 +191,25 @@ async function getProfile(userId, userToken) {
     }
   }
 
-  // Exact same contract expected by the frontend
   return {
     id: userId,
     fullName: data?.full_name || "New User",
     email: data?.email || "",
     phone: data?.phone,
     role: data?.role || "owner",
-    twoFactorEnabled: data?.two_factor_enabled || false,
+    twoFactorEnabled: data?.two_factor_enabled || false
   };
 }
+
 async function updateProfile(userId, workspaceId, { fullName, email, phone }) {
-  // FIXED: Changed update() to upsert() to create a row if it doesn't exist
+  const patch = { id: userId };
+  if (fullName !== undefined) patch.full_name = String(fullName).trim();
+  if (email !== undefined) patch.email = String(email).trim();
+  if (phone !== undefined) patch.phone = String(phone).trim();
+
   const { data, error } = await supabase
     .from("profiles")
-    .upsert({ id: userId, full_name: fullName, email: email, phone: phone })
+    .upsert(patch, { onConflict: "id" })
     .select("*")
     .maybeSingle();
 
@@ -162,47 +221,63 @@ async function updateProfile(userId, workspaceId, { fullName, email, phone }) {
     email: data?.email,
     phone: data?.phone,
     role: data?.role || "owner",
-    twoFactorEnabled: data?.two_factor_enabled || false,
+    twoFactorEnabled: data?.two_factor_enabled || false
   };
 }
 
 async function changePassword(userId, currentPassword, newPassword) {
+  if (typeof newPassword !== "string" || newPassword.length < 8) {
+    throw new ValidationError("New password must be at least 8 characters long.");
+  }
+
   const { data: profile, error: profileError } = await supabase
     .from("profiles")
     .select("email")
     .eq("id", userId)
     .maybeSingle();
-    
+
   assertNoError(profileError, "Failed to load profile for password change");
-  
-  if (!profile || !profile.email) {
+
+  let userEmail = profile?.email;
+  if (!userEmail) {
+    const { data: authUser } = await supabase.auth.admin.getUserById(userId);
+    userEmail = authUser?.user?.email;
+  }
+
+  if (!userEmail) {
     throw new ValidationError("Email not found for this profile. Please update your email first.");
   }
 
-  const { error: verifyError } = await supabase.auth.signInWithPassword({
-    email: profile.email,
-    password: currentPassword,
+  // Ephemeral client so signInWithPassword never mutates the global admin supabase instance
+  const url = process.env.SUPABASE_URL || supabase.supabaseUrl;
+  const anonKey = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_KEY;
+  const ephemeralClient = createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
   });
-  
-  if (verifyError) throw new ValidationError("Current password is incorrect");
+
+  const { error: verifyError } = await ephemeralClient.auth.signInWithPassword({
+    email: userEmail,
+    password: currentPassword
+  });
+
+  if (verifyError) throw new ValidationError("Current password is incorrect.");
 
   const { error: updateError } = await supabase.auth.admin.updateUserById(userId, {
-    password: newPassword,
+    password: newPassword
   });
-  
+
   assertNoError(updateError, "Failed to update password");
 }
 
 async function setTwoFactorEnabled(userId, workspaceId, enabled) {
   const { error } = await supabase
     .from("profiles")
-    .upsert({ id: userId, two_factor_enabled: enabled });
-    
+    .upsert({ id: userId, two_factor_enabled: Boolean(enabled) }, { onConflict: "id" });
+
   assertNoError(error, "Failed to update two-factor setting");
 }
 
 async function listSessions(userId, userToken) {
-  
   const userSupabase = getUserSupabase(userToken);
   const { data, error } = await userSupabase
     .from("user_sessions")
@@ -218,7 +293,7 @@ async function listSessions(userId, userToken) {
     deviceType: s.device_type,
     location: s.location,
     lastActiveAt: s.last_active_at,
-    isCurrent: s.is_current,
+    isCurrent: s.is_current
   }));
 }
 
@@ -227,168 +302,254 @@ async function revokeSession(userId, sessionId) {
     .from("user_sessions")
     .delete()
     .eq("id", sessionId)
-    .eq("user_id", userId) // prevents revoking another user's session by guessing an id
+    .eq("user_id", userId)
     .select("id")
-    .single();
+    .maybeSingle();
 
   assertNoError(error, "Failed to revoke session");
   if (!data) throw new NotFoundError("Session not found");
 }
+
 async function deleteAccount(userId, passedOrgId) {
   let targetOrgId = passedOrgId;
 
-  // Defensive: কন্ট্রোলার থেকে orgId না এলেও organization_members থেকে খুঁজে নেবে
   if (!targetOrgId) {
     const { data: member } = await supabase
-      .from('organization_members')
-      .select('org_id')
-      .eq('user_id', userId)
+      .from("organization_members")
+      .select("org_id")
+      .eq("user_id", userId)
       .maybeSingle();
     if (member?.org_id) targetOrgId = member.org_id;
   }
 
-  // ১. সম্পূর্ণ অর্গানাইজেশন ও এর সব ডিপেন্ডেন্ট ডাটা ওয়াইপ
+  // Fail-closed ownership verification before wiping any organization data
   if (targetOrgId) {
-    // Webhook logs & idempotency
-    await supabase.from('webhook_logs').delete().eq('org_id', targetOrgId);
-    await supabase.from('processed_webhooks').delete().eq('org_id', targetOrgId);
+    const safeOrgId = assertSafeId(targetOrgId, "orgId");
+    const { data: orgMembers, error: memErr } = await supabase
+      .from("organization_members")
+      .select("user_id, role")
+      .eq("org_id", safeOrgId);
 
-    // Chat History (messages -> conversations)
-    const { data: convs } = await supabase
-      .from('conversations')
-      .select('id')
-      .eq('org_id', targetOrgId);
+    assertNoError(memErr, "Failed to verify organization membership");
 
-    if (convs && convs.length > 0) {
-      const convIds = convs.map((c) => c.id);
-      await supabase.from('messages').delete().in('conversation_id', convIds);
+    const members = orgMembers || [];
+    const callerMember = members.find((m) => m.user_id === userId);
+
+    let isOwner = false;
+    if (callerMember) {
+      isOwner = String(callerMember.role || "").toLowerCase() === "owner";
+    } else if (members.length === 0) {
+      // Legacy fallback ONLY when org has zero rows in organization_members
+      const { data: callerProfile } = await supabase
+        .from("profiles")
+        .select("org_id, role")
+        .eq("id", userId)
+        .maybeSingle();
+
+      isOwner =
+        callerProfile?.org_id === safeOrgId &&
+        String(callerProfile?.role || "").toLowerCase() === "owner";
     }
-    await supabase.from('conversations').delete().eq('org_id', targetOrgId);
 
-    // Business Data
-    await supabase.from('orders').delete().eq('org_id', targetOrgId);
-    await supabase.from('products').delete().eq('org_id', targetOrgId);
-    await supabase.from('integrations').delete().eq('org_id', targetOrgId);
-    await supabase.from('bot_configs').delete().eq('org_id', targetOrgId);
-    await supabase.from('escalation_rules').delete().eq('org_id', targetOrgId);
-    await supabase.from('api_keys').delete().eq('org_id', targetOrgId);
-    await supabase.from('notification_settings').delete().eq('org_id', targetOrgId);
+    if (isOwner) {
+      await supabase.from("webhook_logs").delete().eq("workspace_id", safeOrgId);
 
-    // Billing & Invoices
-    await supabase.from('invoices').delete().eq('org_id', targetOrgId);
-    await supabase.from('billing_accounts').delete().eq('org_id', targetOrgId);
+      const { data: convs } = await supabase
+        .from("conversations")
+        .select("id")
+        .eq("org_id", safeOrgId);
 
-    // Organization Members & Org Table
-    await supabase.from('organization_members').delete().eq('org_id', targetOrgId);
-    await supabase.from('organizations').delete().eq('id', targetOrgId);
+      if (convs && convs.length > 0) {
+        const convIds = convs.map((c) => c.id);
+        await supabase.from("messages").delete().in("conversation_id", convIds);
+      }
+      await supabase.from("conversations").delete().eq("org_id", safeOrgId);
+
+      await supabase.from("orders").delete().eq("org_id", safeOrgId);
+      await supabase.from("products").delete().eq("org_id", safeOrgId);
+      await supabase.from("integrations").delete().eq("org_id", safeOrgId);
+      await supabase.from("bot_configs").delete().eq("org_id", safeOrgId);
+      await supabase.from("escalation_rules").delete().eq("org_id", safeOrgId);
+      await supabase.from("api_keys").delete().eq("org_id", safeOrgId);
+      await supabase.from("notification_settings").delete().eq("org_id", safeOrgId);
+      await supabase.from("invoices").delete().eq("org_id", safeOrgId);
+      await supabase.from("billing_accounts").delete().eq("org_id", safeOrgId);
+      await supabase.from("organization_members").delete().eq("org_id", safeOrgId);
+      await supabase.from("organizations").delete().eq("id", safeOrgId);
+    } else if (callerMember) {
+      // Non-owner team member: remove only their own membership, keep organization intact
+      await supabase
+        .from("organization_members")
+        .delete()
+        .eq("org_id", safeOrgId)
+        .eq("user_id", userId);
+    }
   }
 
-  // ২. ইউজার স্পেসিফিক ডাটা ওয়াইপ
-  await supabase.from('user_sessions').delete().eq('user_id', userId);
-  await supabase.from('profiles').delete().eq('id', userId);
+  await supabase.from("user_sessions").delete().eq("user_id", userId);
+  await supabase.from("profiles").delete().eq("id", userId);
 
-  // ৩. Supabase Auth (auth.users) থেকে পার্মানেন্ট ডিলিট
   if (supabase.auth?.admin) {
     try {
       await supabase.auth.admin.deleteUser(userId);
     } catch (authErr) {
-      console.warn('[AUTH ADMIN DELETE ERROR]:', authErr.message);
+      console.warn("[AUTH ADMIN DELETE ERROR]:", authErr.message);
     }
   }
 
   return { success: true };
 }
+
 // ---------------------------------------------------------------------------
-// Store & workspace
+// Store & Workspace
 // ---------------------------------------------------------------------------
 
 async function getWorkspace(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("organizations")
     .select("*")
-    .eq("id", workspaceId)
-    .maybeSingle(); // FIXED: Changed to maybeSingle to prevent crash
+    .eq("id", safeOrgId)
+    .maybeSingle();
 
   assertNoError(error, "Failed to load workspace");
 
   return {
-    id: data?.id || workspaceId,
+    id: data?.id || safeOrgId,
     name: data?.name || "My Workspace",
     timezone: data?.timezone || "UTC",
     currency: data?.currency || "BDT",
-    supportEmail: data?.support_email || "",
+    supportEmail: data?.support_email || ""
   };
 }
 
 async function updateWorkspace(workspaceId, { name, timezone, currency, supportEmail }) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  const patch = { id: safeOrgId };
+  if (name !== undefined) patch.name = String(name).trim();
+  if (timezone !== undefined) patch.timezone = String(timezone).trim();
+  if (currency !== undefined) patch.currency = String(currency).trim();
+  if (supportEmail !== undefined) patch.support_email = String(supportEmail).trim();
+
   const { data, error } = await supabase
     .from("organizations")
-    .upsert({ id: workspaceId, name, timezone, currency, support_email: supportEmail }) // FIXED: Use upsert
+    .upsert(patch, { onConflict: "id" })
     .select("*")
     .maybeSingle();
 
   assertNoError(error, "Failed to update workspace");
   return {
-    id: data?.id || workspaceId,
+    id: data?.id || safeOrgId,
     name: data?.name,
     timezone: data?.timezone,
     currency: data?.currency,
-    supportEmail: data?.support_email,
+    supportEmail: data?.support_email
   };
 }
 
 async function getStoreConnection(workspaceId) {
-  // FIXED: Removed missing shopifyService function and querying DB directly
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("integrations")
-    .select("*")
+    .select("page_id, status, is_connected, credentials")
     .eq("platform", "shopify")
-    .eq("org_id", workspaceId)
+    .eq("org_id", safeOrgId)
     .maybeSingle();
 
-  if (error || !data) return null;
-  return { status: "connected", provider: "Shopify", domain: data.account_name || "Shopify Store", planName: "Active" };
+  if (error || !data || data.status === "disconnected" || data.is_connected === false) return null;
+
+  const domain =
+    data.page_id ||
+    data.credentials?.shop_domain ||
+    data.credentials?.shop ||
+    "Shopify Store";
+
+  return {
+    status: "connected",
+    provider: "Shopify",
+    domain,
+    planName: "Active"
+  };
 }
 
 // ---------------------------------------------------------------------------
-// AI agent guardrails
+// AI Agent Guardrails
 // ---------------------------------------------------------------------------
 
 async function getAIAgentConfig(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("bot_configs")
     .select("*")
-    .eq("org_id", workspaceId) // FIXED: Changed user_id to org_id based on terminal error
+    .eq("org_id", safeOrgId)
     .maybeSingle();
 
   assertNoError(error, "Failed to load AI config");
 
-  return {
-  model: data?.model_name || "Llama-3.1-8b-instant",
-  persona: data?.persona || "Grow AI Assistant",
-  systemPrompt: data?.system_prompt || "",
-  restrictedTopics: data?.restricted_topics || [],
-  confidenceThreshold: data?.confidence_threshold ?? 0.8,
-};
+  const result = {
+    model: data?.model_name || "llama-3.1-8b-instant",
+    persona: data?.persona || "Grow AI Assistant",
+    systemPrompt: data?.system_prompt || "",
+    restrictedTopics: data?.restricted_topics || [],
+    confidenceThreshold: data?.confidence_threshold ?? 0.8
+  };
+
+  if (data && Object.prototype.hasOwnProperty.call(data, "order_capture_fields")) {
+    result.orderCaptureFields = data.order_capture_fields ?? [];
+    result.order_capture_fields = data.order_capture_fields ?? [];
+  }
+
+  return result;
 }
 
-async function updateAIAgentConfig(workspaceId, payload) {
-  const { data, error } = await supabase
-    .from("bot_configs")
-    .upsert({
-  org_id: workspaceId, 
-  model_name: payload.model,
-  system_prompt: payload.systemPrompt,
-  persona: payload.persona,
-  restricted_topics: payload.restrictedTopics,
-  confidence_threshold: payload.confidenceThreshold
-}, { onConflict: 'org_id' })
+async function updateAIAgentConfig(workspaceId, payload = {}) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
 
-    .select("*")
+  const confidence =
+    payload.confidenceThreshold !== undefined
+      ? Math.min(1, Math.max(0, Number(payload.confidenceThreshold)))
+      : 0.8;
+
+  const updateRow = {
+    org_id: safeOrgId,
+    model_name: payload.model,
+    system_prompt: payload.systemPrompt,
+    persona: payload.persona,
+    restricted_topics: Array.isArray(payload.restrictedTopics) ? payload.restrictedTopics : [],
+    confidence_threshold: Number.isNaN(confidence) ? 0.8 : confidence
+  };
+
+  const incomingCaptureFields = payload.orderCaptureFields ?? payload.order_capture_fields;
+  if (incomingCaptureFields !== undefined) {
+    updateRow.order_capture_fields = incomingCaptureFields;
+  }
+
+  const { data: existingBot } = await supabase
+    .from("bot_configs")
+    .select("id")
+    .eq("org_id", safeOrgId)
     .maybeSingle();
 
+  const { error } = existingBot?.id
+    ? await supabase.from("bot_configs").update(updateRow).eq("id", existingBot.id)
+    : await supabase.from("bot_configs").insert(updateRow);
+
   assertNoError(error, "Failed to update AI agent config");
-  return payload;
+
+  const response = {
+    model: updateRow.model_name,
+    persona: updateRow.persona,
+    systemPrompt: updateRow.system_prompt,
+    restrictedTopics: updateRow.restricted_topics,
+    confidenceThreshold: updateRow.confidence_threshold
+  };
+
+  if (incomingCaptureFields !== undefined) {
+    response.orderCaptureFields = incomingCaptureFields;
+    response.order_capture_fields = incomingCaptureFields;
+  }
+
+  return response;
 }
 
 async function getAvailableModels() {
@@ -399,112 +560,203 @@ async function getAvailableModels() {
 }
 
 // ---------------------------------------------------------------------------
-// Team & escalations
+// Team & Escalations
 // ---------------------------------------------------------------------------
 
 async function listTeamMembers(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("organization_members")
-    .select("*") // FIXED: Removed specific user_role_type to avoid column error
-    .eq("org_id", workspaceId);
+    .select("id, email, full_name, role, status")
+    .eq("org_id", safeOrgId);
 
   assertNoError(error, "Failed to load team members");
   return (data ?? []).map((m) => ({
     id: m.id,
     email: m.email || "",
     fullName: m.full_name || "",
-    role: m.role || "member", // FIXED: Adjusted to fallback role
-    status: m.status || "active",
+    role: m.role || "member",
+    status: m.status || "active"
   }));
 }
 
-async function inviteTeamMember(workspaceId, { email, role }) {
+async function inviteTeamMember(workspaceId, actorUserId, { email, role }) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  await assertCanManageTeam(safeOrgId, actorUserId);
+
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new ValidationError("Valid email address is required.");
+  }
+
+  const normalizedRole = String(role || "member").trim().toLowerCase();
+  if (!ALLOWED_ASSIGNABLE_ROLES.has(normalizedRole)) {
+    throw new ValidationError("Invalid role. Allowed roles: admin, member, agent, viewer.");
+  }
+
   const { data, error } = await supabase
     .from("organization_members")
-    .insert({ org_id: workspaceId, email, role: role, full_name: "Pending Member", status: "pending" })
-    .select("*")
+    .insert({
+      org_id: safeOrgId,
+      email: cleanEmail,
+      role: normalizedRole,
+      full_name: "Pending Member",
+      status: "pending"
+    })
+    .select("id, email, full_name, role, status")
     .single();
 
   assertNoError(error, "Failed to invite team member");
-  return { id: data?.id, email: data?.email, fullName: data?.full_name, role: data?.role, status: data?.status };
+  return {
+    id: data?.id,
+    email: data?.email,
+    fullName: data?.full_name,
+    role: data?.role,
+    status: data?.status
+  };
 }
 
-async function updateTeamMember(workspaceId, memberId, { role }) {
+async function updateTeamMember(workspaceId, actorUserId, memberId, { role }) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  await assertCanManageTeam(safeOrgId, actorUserId);
+
+  const normalizedRole = String(role || "").trim().toLowerCase();
+  if (!ALLOWED_ASSIGNABLE_ROLES.has(normalizedRole)) {
+    throw new ValidationError("Invalid role. Allowed roles: admin, member, agent, viewer.");
+  }
+
+  const { data: target } = await supabase
+    .from("organization_members")
+    .select("id, role, user_id")
+    .eq("id", memberId)
+    .eq("org_id", safeOrgId)
+    .maybeSingle();
+
+  if (!target) throw new NotFoundError("Team member not found.");
+  if (String(target.role || "").toLowerCase() === "owner") {
+    throw new ForbiddenError("Workspace owner role cannot be modified.");
+  }
+
   const { data, error } = await supabase
     .from("organization_members")
-    .update({ role: role })
+    .update({ role: normalizedRole })
     .eq("id", memberId)
-    .eq("org_id", workspaceId)
-    .select("*")
+    .eq("org_id", safeOrgId)
+    .select("id, email, full_name, role, status")
     .maybeSingle();
 
   assertNoError(error, "Failed to update team member");
-  return { id: data?.id, email: data?.email, fullName: data?.full_name, role: data?.role, status: data?.status };
+  return {
+    id: data?.id,
+    email: data?.email,
+    fullName: data?.full_name,
+    role: data?.role,
+    status: data?.status
+  };
 }
 
-async function removeTeamMember(workspaceId, memberId) {
+async function removeTeamMember(workspaceId, actorUserId, memberId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  await assertCanManageTeam(safeOrgId, actorUserId);
+
+  const { data: target } = await supabase
+    .from("organization_members")
+    .select("id, role, user_id")
+    .eq("id", memberId)
+    .eq("org_id", safeOrgId)
+    .maybeSingle();
+
+  if (!target) throw new NotFoundError("Team member not found.");
+  if (String(target.role || "").toLowerCase() === "owner") {
+    throw new ForbiddenError("Workspace owner cannot be removed.");
+  }
+  if (target.user_id && target.user_id === actorUserId) {
+    throw new ValidationError("You cannot remove yourself from the workspace.");
+  }
+
   const { error } = await supabase
     .from("organization_members")
     .delete()
     .eq("id", memberId)
-    .eq("org_id", workspaceId);
+    .eq("org_id", safeOrgId);
+
   assertNoError(error, "Failed to remove team member");
 }
 
 async function getEscalationRules(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("escalation_rules")
     .select("*")
-    .eq("workspace_id", workspaceId)
-    .maybeSingle(); // FIXED: Used maybeSingle to prevent crash on empty table
+    .eq("workspace_id", safeOrgId)
+    .maybeSingle();
 
   assertNoError(error, "Failed to load escalation rules");
 
   return {
-    workingHours: data?.working_hours || { start: "09:00", end: "17:00", days: ["Mon", "Tue", "Wed", "Thu", "Fri"] },
+    workingHours: data?.working_hours || {
+      start: "09:00",
+      end: "17:00",
+      days: ["Mon", "Tue", "Wed", "Thu", "Fri"]
+    },
     handoverOnLowConfidence: data?.handover_on_low_confidence ?? true,
     handoverOnNegativeSentiment: data?.handover_on_negative_sentiment ?? true,
     handoverOnRefundRequest: data?.handover_on_refund_request ?? true,
-    maxRepliesBeforeHandover: data?.max_replies_before_handover ?? 5,
+    maxRepliesBeforeHandover: data?.max_replies_before_handover ?? 5
   };
 }
 
-async function updateEscalationRules(workspaceId, payload) {
-  const { data, error } = await supabase
+async function updateEscalationRules(workspaceId, payload = {}) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  const row = {
+    org_id: safeOrgId,
+    workspace_id: safeOrgId,
+    working_hours: payload.working_hours ?? payload.workingHours,
+    handover_on_low_confidence:
+      payload.handover_on_low_confidence ?? payload.handoverOnLowConfidence,
+    handover_on_negative_sentiment:
+      payload.handover_on_negative_sentiment ?? payload.handoverOnNegativeSentiment,
+    handover_on_refund_request:
+      payload.handover_on_refund_request ?? payload.handoverOnRefundRequest,
+    max_replies_before_handover:
+      payload.max_replies_before_handover ?? payload.maxRepliesBeforeHandover
+  };
+
+  const { data: existingRule } = await supabase
     .from("escalation_rules")
-    .upsert({
-      org_id: workspaceId,
-      working_hours: payload.working_hours,
-      handover_on_low_confidence: payload.handover_on_low_confidence,
-      handover_on_negative_sentiment: payload.handover_on_negative_sentiment,
-      handover_on_refund_request: payload.handover_on_refund_request,
-      max_replies_before_handover: payload.max_replies_before_handover
-    }, { onConflict: 'org_id' })
-    .select("*")
+    .select("id")
+    .or(`org_id.eq.${safeOrgId},workspace_id.eq.${safeOrgId}`)
     .maybeSingle();
+
+  const { error } = existingRule?.id
+    ? await supabase.from("escalation_rules").update(row).eq("id", existingRule.id)
+    : await supabase.from("escalation_rules").insert(row);
 
   assertNoError(error, "Failed to update escalation rules");
   return payload;
 }
 
-
 // ---------------------------------------------------------------------------
-// Integrations & channels
+// Integrations & Channels (Never loads access_token into RAM)
 // ---------------------------------------------------------------------------
 
 async function listIntegrations(workspaceId) {
-  // FIXED: Querying DB directly instead of calling non-existent service functions
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("integrations")
-    .select("*")
-    .eq("org_id", workspaceId);
+    .select("platform, page_id, status, is_connected, credentials")
+    .eq("org_id", safeOrgId);
 
   if (error || !data) return [];
-  
+
   return data.map((i) => ({
     provider: i.platform,
-    status: i.status === "connected" || i.is_active ? "connected" : "disconnected",
-    connectedAccount: i.account_name || i.shop_domain || "Connected Account",
+    status: i.status === "connected" && i.is_connected !== false ? "connected" : "disconnected",
+    connectedAccount:
+      i.credentials?.displayPhoneNumber ||
+      i.credentials?.shop_domain ||
+      i.page_id ||
+      "Connected Account"
   }));
 }
 
@@ -513,123 +765,165 @@ async function connectIntegration(workspaceId, provider) {
 }
 
 async function disconnectIntegration(workspaceId, provider) {
-  await supabase
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  const cleanProvider = String(provider || "").trim().toLowerCase();
+  if (!ALLOWED_PLATFORMS.has(cleanProvider)) {
+    throw new ValidationError("Invalid integration provider.");
+  }
+
+  const { data: existing, error: fetchErr } = await supabase
     .from("integrations")
-    .delete()
-    .eq("platform", provider)
-    .eq("org_id", workspaceId);
+    .select("id, credentials")
+    .eq("platform", cleanProvider)
+    .eq("org_id", safeOrgId)
+    .maybeSingle();
+
+  assertNoError(fetchErr, "Failed to locate integration");
+
+  if (existing) {
+    const cleaned = existing.credentials ? { ...existing.credentials } : {};
+    delete cleaned.apiKey;
+    delete cleaned.access_token;
+    delete cleaned.accessToken;
+
+    const { error } = await supabase
+      .from("integrations")
+      .update({
+        status: "disconnected",
+        is_connected: false,
+        access_token: null,
+        credentials: cleaned,
+        updated_at: new Date()
+      })
+      .eq("id", existing.id);
+
+    assertNoError(error, "Failed to disconnect integration");
+  }
+
   return null;
 }
 
 // ---------------------------------------------------------------------------
-// Notifications
+// Notifications (SSRF-Protected Slack & Discord Webhooks)
 // ---------------------------------------------------------------------------
 
-// // Notifications
-// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-// --- ENTERPRISE TENANT RESOLUTION HELPER ---
 async function resolveTenantOrgId(workspaceId) {
-    if (!workspaceId) return null;
+  if (!workspaceId) return null;
+  const safeId = assertSafeId(workspaceId, "workspaceId");
 
-    // Direct organization members lookup to map user_id -> tenant org_id
-    const { data: member } = await supabase
-        .from('organization_members')
-        .select('org_id')
-        .or(`org_id.eq.${workspaceId},user_id.eq.${workspaceId}`)
-        .maybeSingle();
+  const { data: member } = await supabase
+    .from("organization_members")
+    .select("org_id")
+    .or(`org_id.eq.${safeId},user_id.eq.${safeId}`)
+    .maybeSingle();
 
-    return member?.org_id || workspaceId;
+  return member?.org_id || safeId;
 }
 
 async function getNotificationSettings(workspaceId) {
-    const targetId = await resolveTenantOrgId(workspaceId);
-    if (!targetId) return null;
+  const targetId = await resolveTenantOrgId(workspaceId);
+  if (!targetId) return null;
 
-    const { data, error } = await supabase
-        .from("notification_settings")
-        .select("slack, discord")
-        .or(`org_id.eq.${targetId},workspace_id.eq.${targetId}`)
-        .maybeSingle();
+  const { data, error } = await supabase
+    .from("notification_settings")
+    .select("slack, discord")
+    .or(`org_id.eq.${targetId},workspace_id.eq.${targetId}`)
+    .maybeSingle();
 
-    assertNoError(error, "Failed to load notification settings");
+  assertNoError(error, "Failed to load notification settings");
 
-    const defaults = { webhookUrl: "", notifyOnHandover: false, notifyOnOrderStatus: false };
-    return {
-        slack: { ...defaults, ...(data?.slack ?? {}) },
-        discord: { ...defaults, ...(data?.discord ?? {}) },
-    };
+  const defaults = { webhookUrl: "", notifyOnHandover: false, notifyOnOrderStatus: false };
+  return {
+    slack: { ...defaults, ...(data?.slack ?? {}) },
+    discord: { ...defaults, ...(data?.discord ?? {}) }
+  };
 }
 
-async function updateNotificationSettings(workspaceId, payload) {
-    const targetId = await resolveTenantOrgId(workspaceId);
-    if (!targetId) throw new ValidationError("Tenant Organization ID could not be resolved.");
+async function updateNotificationSettings(workspaceId, payload = {}) {
+  const targetId = await resolveTenantOrgId(workspaceId);
+  if (!targetId) throw new ValidationError("Tenant Organization ID could not be resolved.");
 
-    // Inspect existing row for this exact Tenant Org
-    const { data: existing, error: checkError } = await supabase
-        .from("notification_settings")
-        .select("id")
-        .or(`org_id.eq.${targetId},workspace_id.eq.${targetId}`)
-        .maybeSingle();
+  const cleanSlack = {
+    webhookUrl: validateWebhookUrl("slack", payload.slack?.webhookUrl),
+    notifyOnHandover: Boolean(payload.slack?.notifyOnHandover),
+    notifyOnOrderStatus: Boolean(payload.slack?.notifyOnOrderStatus)
+  };
 
-    assertNoError(checkError, "Failed to check existing notification settings");
+  const cleanDiscord = {
+    webhookUrl: validateWebhookUrl("discord", payload.discord?.webhookUrl),
+    notifyOnHandover: Boolean(payload.discord?.notifyOnHandover),
+    notifyOnOrderStatus: Boolean(payload.discord?.notifyOnOrderStatus)
+  };
 
-    let result;
-    if (existing?.id) {
-        result = await supabase
-            .from("notification_settings")
-            .update({
-                org_id: targetId,
-                workspace_id: targetId,
-                slack: payload.slack || {},
-                discord: payload.discord || {}
-            })
-            .eq("id", existing.id)
-            .select("slack, discord")
-            .maybeSingle();
-    } else {
-        result = await supabase
-            .from("notification_settings")
-            .insert({
-                org_id: targetId,
-                workspace_id: targetId,
-                slack: payload.slack || {},
-                discord: payload.discord || {}
-            })
-            .select("slack, discord")
-            .single();
-    }
+  const { data: existing, error: checkError } = await supabase
+    .from("notification_settings")
+    .select("id")
+    .or(`org_id.eq.${targetId},workspace_id.eq.${targetId}`)
+    .maybeSingle();
 
-    assertNoError(result.error, "Failed to update notification settings");
-    return {
-        slack: result.data?.slack || payload.slack,
-        discord: result.data?.discord || payload.discord
-    };
+  assertNoError(checkError, "Failed to check existing notification settings");
+
+  let result;
+  if (existing?.id) {
+    result = await supabase
+      .from("notification_settings")
+      .update({
+        org_id: targetId,
+        workspace_id: targetId,
+        slack: cleanSlack,
+        discord: cleanDiscord
+      })
+      .eq("id", existing.id)
+      .select("slack, discord")
+      .maybeSingle();
+  } else {
+    result = await supabase
+      .from("notification_settings")
+      .insert({
+        org_id: targetId,
+        workspace_id: targetId,
+        slack: cleanSlack,
+        discord: cleanDiscord
+      })
+      .select("slack, discord")
+      .single();
+  }
+
+  assertNoError(result.error, "Failed to update notification settings");
+  return {
+    slack: result.data?.slack || cleanSlack,
+    discord: result.data?.discord || cleanDiscord
+  };
 }
-       
 
 async function sendTestWebhook(workspaceId, channel) {
   const settingsRow = await getNotificationSettings(workspaceId);
-  const url = settingsRow[channel]?.webhookUrl;
-  if (!url) throw new ValidationError(`No ${channel} webhook URL configured`);
+  const rawUrl = settingsRow?.[channel]?.webhookUrl;
+  if (!rawUrl) throw new ValidationError(`No ${channel} webhook URL configured.`);
 
-  const body = channel === "slack"
+  // Re-validate immediately before fetch (prevents SSRF even from legacy DB rows)
+  const safeUrl = validateWebhookUrl(channel, rawUrl);
+
+  const body =
+    channel === "slack"
       ? { text: "✅ Test alert from Grow — your Slack webhook is working." }
       : { content: "✅ Test alert from Grow — your Discord webhook is working." };
 
-  const response = await fetch(url, {
+  const response = await fetch(safeUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    redirect: "error",
+    signal: AbortSignal.timeout(8000)
   });
 
   if (!response.ok) {
-    throw new ValidationError(`Webhook responded with status ${response.status}`);
+    throw new ValidationError(`Webhook responded with status ${response.status}.`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// API keys & webhook logs
+// API Keys & Webhook Logs
 // ---------------------------------------------------------------------------
 
 function generateApiKey() {
@@ -639,10 +933,11 @@ function generateApiKey() {
 }
 
 async function listApiKeys(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("api_keys")
-    .select("*")
-    .eq("workspace_id", workspaceId)
+    .select("id, label, key_prefix, key_last_four, created_at, last_used_at")
+    .or(`org_id.eq.${safeOrgId},workspace_id.eq.${safeOrgId}`)
     .order("created_at", { ascending: false });
 
   assertNoError(error, "Failed to load API keys");
@@ -652,26 +947,27 @@ async function listApiKeys(workspaceId) {
     prefix: k.key_prefix,
     lastFour: k.key_last_four,
     createdAt: k.created_at,
-    lastUsedAt: k.last_used_at,
+    lastUsedAt: k.last_used_at
   }));
 }
 
 async function createApiKey(workspaceId, label) {
-  if (!label || !label.trim()) throw new ValidationError("label is required");
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  if (!label || !String(label).trim()) throw new ValidationError("label is required");
 
   const { secret, hash, prefix, lastFour } = generateApiKey();
 
   const { data, error } = await supabase
     .from("api_keys")
     .insert({
-      org_id: workspaceId,
-      workspace_id: workspaceId,
-      label: label.trim(),
+      org_id: safeOrgId,
+      workspace_id: safeOrgId,
+      label: String(label).trim().slice(0, 80),
       key_hash: hash,
       key_prefix: prefix,
-      key_last_four: lastFour,
+      key_last_four: lastFour
     })
-    .select("*")
+    .select("id, label, created_at")
     .single();
 
   assertNoError(error, "Failed to create API key");
@@ -679,11 +975,12 @@ async function createApiKey(workspaceId, label) {
 }
 
 async function revokeApiKey(workspaceId, keyId) {
-  const { data, error } = await supabase
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+  const { error } = await supabase
     .from("api_keys")
     .delete()
     .eq("id", keyId)
-    .eq("workspace_id", workspaceId)
+    .or(`org_id.eq.${safeOrgId},workspace_id.eq.${safeOrgId}`)
     .select("id")
     .maybeSingle();
 
@@ -691,12 +988,13 @@ async function revokeApiKey(workspaceId, keyId) {
 }
 
 async function getWebhookLogs(workspaceId, { limit = 20, cursor } = {}) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   let query = supabase
     .from("webhook_logs")
-    .select("*")
-    .eq("workspace_id", workspaceId)
+    .select("id, event, endpoint, success, status_code, created_at")
+    .eq("workspace_id", safeOrgId)
     .order("created_at", { ascending: false })
-    .limit(Math.min(Number(limit) || 20, 100));
+    .limit(Math.min(Math.max(Number(limit) || 20, 1), 100));
 
   if (cursor) query = query.lt("created_at", cursor);
 
@@ -709,30 +1007,29 @@ async function getWebhookLogs(workspaceId, { limit = 20, cursor } = {}) {
     endpoint: l.endpoint,
     success: l.success,
     statusCode: l.status_code,
-    createdAt: l.created_at,
+    createdAt: l.created_at
   }));
 }
 
-
-
-// /////////////////////////////////////////////////////////////////////////
-// // Billing & Usage
-// /////////////////////////////////////////////////////////////////////////
+// ---------------------------------------------------------------------------
+// Billing & Usage
+// ---------------------------------------------------------------------------
 
 async function getBillingUsage(workspaceId) {
-  // ১. সুপাবেস থেকে ডাটা ফেচ
-  let { data: billing, error: billingError } = await supabase
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
+
+  let { data: billing } = await supabase
     .from("billing_accounts")
     .select("*")
-    .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
+    .or(`org_id.eq.${safeOrgId},workspace_id.eq.${safeOrgId}`)
     .maybeSingle();
 
-  // রেকর্ড না থাকলে ডিফল্ট ফ্রি রেকর্ড তৈরি করা (১০ মেটা কাস্টমার, ১০০ শপিফাই মেসেজ)
   if (!billing) {
     const { data: newBilling, error: insertError } = await supabase
       .from("billing_accounts")
       .insert({
-        org_id: workspaceId,
+        org_id: safeOrgId,
+        workspace_id: safeOrgId,
         meta_plan: "Grow Free",
         meta_status: "active",
         meta_customers_limit: 10,
@@ -750,20 +1047,16 @@ async function getBillingUsage(workspaceId) {
     }
   }
 
-  // ২. অ্যাক্টিভ ও চলতি মাসের চ্যাট গণনা
-  const [
-    { count: activeChats },
-    { count: usedChats }
-  ] = await Promise.all([
+  const [{ count: activeChats }, { count: usedChats }] = await Promise.all([
     supabase
       .from("conversations")
       .select("id", { count: "exact", head: true })
-      .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
+      .eq("org_id", safeOrgId)
       .eq("status", "open"),
     supabase
       .from("conversations")
       .select("id", { count: "exact", head: true })
-      .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
+      .eq("org_id", safeOrgId)
   ]);
 
   return {
@@ -771,7 +1064,7 @@ async function getBillingUsage(workspaceId) {
     meta_status: billing?.meta_status || "active",
     meta_customers_limit: billing?.meta_customers_limit || 10,
     meta_customers_used: billing?.meta_customers_used || 0,
-    
+
     shopify_plan: billing?.shopify_plan || "Grow Free",
     shopify_status: billing?.shopify_status || "active",
     shopify_messages_limit: billing?.shopify_messages_limit || 100,
@@ -782,56 +1075,28 @@ async function getBillingUsage(workspaceId) {
   };
 }
 
-async function updateBillingPlan(workspaceId, { provider, planName, limit, priceLabel }) {
-  let updateData = {};
-
-  if (provider === "shopify") {
-    updateData = {
-      shopify_plan: planName,
-      shopify_status: "active",
-      shopify_messages_limit: limit,
-      updated_at: new Date().toISOString()
-    };
-  } else {
-    updateData = {
-      meta_plan: planName,
-      meta_status: "active",
-      meta_customers_limit: limit,
-      updated_at: new Date().toISOString()
-    };
-  }
-
-  const { data, error } = await supabase
-    .from("billing_accounts")
-    .update(updateData)
-    .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
-    .select()
-    .single();
-
-  assertNoError(error, "Failed to update billing plan");
-  return data;
-}
-
 async function getInvoices(workspaceId) {
+  const safeOrgId = assertSafeId(workspaceId, "workspaceId");
   const { data, error } = await supabase
     .from("invoices")
-    .select("*")
-    .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
+    .select("id, date, amount_label, pdf_url")
+    .or(`org_id.eq.${safeOrgId},workspace_id.eq.${safeOrgId}`)
     .order("date", { ascending: false });
 
   assertNoError(error, "Failed to load invoices");
   return (data || []).map((i) => ({
     id: i.id,
     date: i.date,
-    amountLabel: i.amount_label || `$${i.amount || 0}`,
+    amountLabel: i.amount_label || "$0",
     pdfUrl: i.pdf_url
   }));
 }
 
 export {
- deleteAccount,
+  deleteAccount,
   NotFoundError,
   ValidationError,
+  ForbiddenError,
   getProfile,
   updateProfile,
   changePassword,
@@ -861,5 +1126,5 @@ export {
   revokeApiKey,
   getWebhookLogs,
   getBillingUsage,
-  getInvoices,
+  getInvoices
 };
