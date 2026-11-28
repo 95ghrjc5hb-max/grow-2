@@ -7,6 +7,14 @@ function sanitizeJobIdPart(value) {
   return String(value).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
+function hashJobIdPart(value) {
+  return crypto
+    .createHash('sha256')
+    .update(String(value))
+    .digest('hex')
+    .slice(0, 32);
+}
+
 /**
  * 10-second window hash for jobs without a database ID.
  * Prevents instant duplicate enqueues while allowing the same message/image
@@ -70,7 +78,7 @@ export const enqueueInboundEvent = async ({
   // Idempotent Job ID: orgId সহ যাতে মাল্টি-টেন্যান্ট কলিশন না হয়
   let jobId;
   if (platformMessageId) {
-    jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-${sanitizeJobIdPart(platformMessageId)}`;
+    jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`;
   } else {
     const fallback = hashPayloadWithWindow({ senderId, messageText, imageUrl });
     jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-noid-${fallback}`;
@@ -135,7 +143,9 @@ export const enqueueOutboundMessage = async ({
   // Idempotent Job ID: messageId থাকলে স্থায়ী আইডি, না থাকলে ১০ সেকেন্ডের উইন্ডো হ্যাশ
   let jobId;
   if (messageId) {
-    jobId = `out-${sanitizeJobIdPart(orgId)}-${platform}-${sanitizeJobIdPart(messageId)}`;
+    const safeMsgId =
+      String(messageId).length > 64 ? hashJobIdPart(messageId) : sanitizeJobIdPart(messageId);
+    jobId = `out-${sanitizeJobIdPart(orgId)}-${platform}-${safeMsgId}`;
   } else {
     const fallback = hashPayloadWithWindow({ recipientId, messagePayload });
     jobId = `out-${sanitizeJobIdPart(orgId)}-${platform}-noid-${fallback}`;
