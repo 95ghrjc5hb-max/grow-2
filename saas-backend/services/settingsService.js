@@ -815,9 +815,22 @@ async function resolveTenantOrgId(workspaceId) {
     .from("organization_members")
     .select("org_id")
     .or(`org_id.eq.${safeId},user_id.eq.${safeId}`)
+    .limit(1)
     .maybeSingle();
 
   return member?.org_id || safeId;
+}
+
+function normalizeNotificationChannel(raw = {}) {
+  const orderUpdateEnabled = Boolean(
+    raw?.notifyOnOrderUpdate ?? raw?.notifyOnOrderStatus ?? false
+  );
+  return {
+    webhookUrl: raw?.webhookUrl || "",
+    notifyOnHandover: Boolean(raw?.notifyOnHandover),
+    notifyOnOrderUpdate: orderUpdateEnabled,
+    notifyOnOrderStatus: orderUpdateEnabled
+  };
 }
 
 async function getNotificationSettings(workspaceId) {
@@ -832,10 +845,9 @@ async function getNotificationSettings(workspaceId) {
 
   assertNoError(error, "Failed to load notification settings");
 
-  const defaults = { webhookUrl: "", notifyOnHandover: false, notifyOnOrderStatus: false };
   return {
-    slack: { ...defaults, ...(data?.slack ?? {}) },
-    discord: { ...defaults, ...(data?.discord ?? {}) }
+    slack: normalizeNotificationChannel(data?.slack),
+    discord: normalizeNotificationChannel(data?.discord)
   };
 }
 
@@ -843,16 +855,25 @@ async function updateNotificationSettings(workspaceId, payload = {}) {
   const targetId = await resolveTenantOrgId(workspaceId);
   if (!targetId) throw new ValidationError("Tenant Organization ID could not be resolved.");
 
+  const slackOrderUpdate = Boolean(
+    payload.slack?.notifyOnOrderUpdate ?? payload.slack?.notifyOnOrderStatus ?? false
+  );
+  const discordOrderUpdate = Boolean(
+    payload.discord?.notifyOnOrderUpdate ?? payload.discord?.notifyOnOrderStatus ?? false
+  );
+
   const cleanSlack = {
     webhookUrl: validateWebhookUrl("slack", payload.slack?.webhookUrl),
     notifyOnHandover: Boolean(payload.slack?.notifyOnHandover),
-    notifyOnOrderStatus: Boolean(payload.slack?.notifyOnOrderStatus)
+    notifyOnOrderUpdate: slackOrderUpdate,
+    notifyOnOrderStatus: slackOrderUpdate
   };
 
   const cleanDiscord = {
     webhookUrl: validateWebhookUrl("discord", payload.discord?.webhookUrl),
     notifyOnHandover: Boolean(payload.discord?.notifyOnHandover),
-    notifyOnOrderStatus: Boolean(payload.discord?.notifyOnOrderStatus)
+    notifyOnOrderUpdate: discordOrderUpdate,
+    notifyOnOrderStatus: discordOrderUpdate
   };
 
   const { data: existing, error: checkError } = await supabase
@@ -921,7 +942,68 @@ async function sendTestWebhook(workspaceId, channel) {
     throw new ValidationError(`Webhook responded with status ${response.status}.`);
   }
 }
+async function sendOrderStatusNotification(workspaceId, { order, previousStatus, newStatus } = {}) {
+  try {
+    const settingsRow = await getNotificationSettings(workspaceId);
+    if (!settingsRow) return;
 
+    const orderRef =
+      order?.order_id || order?.order_number || (order?.id ? `#${String(order.id).slice(0, 8)}` : "Unknown");
+    const customerName = order?.customer_name || order?.customer || order?.customerName || "Customer";
+    const customerPhone = order?.customer_phone || order?.customerPhone || "";
+    const statusLine =
+      previousStatus && previousStatus !== newStatus
+        ? `${previousStatus} → ${newStatus}`
+        : `${newStatus || order?.status || "Updated"}`;
+
+    const details = [
+      `Order: ${orderRef}`,
+      `Customer: ${customerName}${customerPhone ? ` (${customerPhone})` : ""}`,
+      `Status: ${statusLine}`
+    ].join("\n");
+
+    const tasks = [];
+
+    for (const channel of ["slack", "discord"]) {
+      const cfg = settingsRow[channel];
+      const enabled = Boolean(cfg?.notifyOnOrderUpdate ?? cfg?.notifyOnOrderStatus);
+      if (!enabled || !cfg?.webhookUrl) continue;
+
+      let safeUrl;
+      try {
+        safeUrl = validateWebhookUrl(channel, cfg.webhookUrl);
+      } catch (urlErr) {
+        console.warn(`[ORDER NOTIFY SKIP] Invalid ${channel} URL:`, urlErr.message);
+        continue;
+      }
+
+      const body =
+        channel === "slack"
+          ? { text: `📦 *Order Status Updated*\n${details}` }
+          : { content: `📦 **Order Status Updated**\n${details}` };
+
+      tasks.push(
+        fetch(safeUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(8000)
+        }).then((res) => {
+          if (!res.ok) {
+            console.warn(`[ORDER NOTIFY WARN] ${channel} responded with status ${res.status}`);
+          }
+        })
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  } catch (err) {
+    console.error("[ORDER NOTIFY ERROR]:", err.message);
+  }
+}
 // ---------------------------------------------------------------------------
 // API Keys & Webhook Logs
 // ---------------------------------------------------------------------------
@@ -1121,6 +1203,7 @@ export {
   getNotificationSettings,
   updateNotificationSettings,
   sendTestWebhook,
+  sendOrderStatusNotification,
   listApiKeys,
   createApiKey,
   revokeApiKey,
