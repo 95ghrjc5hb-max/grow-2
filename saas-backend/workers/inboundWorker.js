@@ -669,26 +669,83 @@ export const inboundWorker = new Worker(
       }
     }
 
-    // 11. Dynamic Order Creation
+   // 11. Dynamic Order Creation
     if (aiResponse && aiResponse.orderData) {
       const orderData = aiResponse.orderData;
-      const generatedOrderId = `ORD-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      // Per-tenant atomic sequential Order ID (ORD-1, ORD-2, ...)
+      let generatedOrderId = null;
+      try {
+        const { data: seqOrderId, error: seqErr } = await supabase.rpc('next_org_order_id', {
+          p_org_id: orgId,
+        });
+        if (!seqErr && seqOrderId) {
+          generatedOrderId = String(seqOrderId);
+        } else if (seqErr) {
+          console.error('[ORDER SEQ RPC ERROR]:', seqErr.message);
+        }
+      } catch (rpcErr) {
+        console.error('[ORDER SEQ RPC EXCEPTION]:', rpcErr.message);
+      }
+      if (!generatedOrderId) {
+        generatedOrderId = `ORD-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      }
+
+      const parsePositiveInt = (val, fallback = 1) => {
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          const n = Math.floor(val);
+          return n > 0 ? n : fallback;
+        }
+        const match = String(val ?? '').match(/\d+/);
+        if (!match) return fallback;
+        const n = parseInt(match[0], 10);
+        return Number.isFinite(n) && n > 0 ? n : fallback;
+      };
+
+      const parseMoney = (val, fallback = 0) => {
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        const cleaned = String(val ?? '').replace(/[^0-9.-]/g, '');
+        const n = parseFloat(cleaned);
+        return Number.isFinite(n) ? n : fallback;
+      };
+
+      const cleanRawValue = (val) => {
+        if (val === null || val === undefined) return null;
+        if (typeof val === 'object') return JSON.stringify(val);
+        const str = String(val).trim();
+        if (!str || str.toLowerCase() === 'null' || str.toLowerCase() === 'undefined') {
+          return null;
+        }
+        return str;
+      };
 
       const finalCustomerName =
-        orderData.customer_name ||
-        orderData.customerName ||
-        orderData.name ||
-        orderData.fullName ||
+        cleanRawValue(orderData.customer_name) ||
+        cleanRawValue(orderData.customerName) ||
+        cleanRawValue(orderData.name) ||
+        cleanRawValue(orderData.fullName) ||
         customerName ||
         'Valued Customer';
-      const finalPhone =
-        orderData.phone_number || orderData.phone || orderData.customer_phone || senderId;
-      const finalAddress =
-        orderData.delivery_address || orderData.address || orderData.shipping_address || null;
 
-      const quantity = parseInt(orderData.product_quantity || orderData.quantity || 1, 10);
-      const finalTotal = parseFloat(orderData.totalPrice || orderData.total_amount || 0) || 0;
-      const deliveryCharge = parseFloat(orderData.delivery_charge || 0) || 0;
+      const rawPhone =
+        cleanRawValue(orderData.phone_number) ||
+        cleanRawValue(orderData.phone) ||
+        cleanRawValue(orderData.customer_phone);
+      const finalPhone = rawPhone || (platform === 'whatsapp' ? senderId : null);
+
+      const finalAddress =
+        cleanRawValue(orderData.delivery_address) ||
+        cleanRawValue(orderData.address) ||
+        cleanRawValue(orderData.shipping_address) ||
+        null;
+
+      const quantity = parsePositiveInt(orderData.product_quantity ?? orderData.quantity, 1);
+      const deliveryCharge = parseMoney(orderData.delivery_fee ?? orderData.delivery_charge, 0);
+      const subtotal = parseMoney(orderData.subtotal, 0);
+      let finalTotal = parseMoney(orderData.totalPrice ?? orderData.total_amount, 0);
+      if (finalTotal === 0 && (subtotal > 0 || deliveryCharge > 0)) {
+        finalTotal = subtotal + deliveryCharge;
+      }
 
       const coreKeys = new Set([
         'customer_name', 'customerName', 'name', 'fullName',
@@ -696,30 +753,73 @@ export const inboundWorker = new Worker(
         'delivery_address', 'address', 'shipping_address',
         'product_quantity', 'quantity',
         'product_title', 'product_name', 'products', 'orderedProducts',
-        'totalPrice', 'total_amount', 'delivery_charge',
+        'product_image', 'image_url',
+        'subtotal', 'totalPrice', 'total_amount', 'amount',
+        'delivery_fee', 'delivery_charge', 'delivery_zone', 'currency',
+        'custom_details',
       ]);
 
+      // Unpack custom_details cleanly (never double-nested) + fallback to any top-level custom keys
       const dynamicCustomDetails = {};
-      const variantSpecs = [];
+      if (
+        orderData.custom_details &&
+        typeof orderData.custom_details === 'object' &&
+        !Array.isArray(orderData.custom_details)
+      ) {
+        Object.entries(orderData.custom_details).forEach(([key, value]) => {
+          if (key === 'custom_details') return;
+          const cleaned = cleanRawValue(value);
+          if (cleaned !== null) {
+            dynamicCustomDetails[key] = cleaned;
+          }
+        });
+      }
 
       Object.entries(orderData).forEach(([key, value]) => {
-        if (!coreKeys.has(key) && value !== null && value !== undefined) {
-          dynamicCustomDetails[key] = value;
-          if (key !== 'delivery_zone' && key !== 'currency') {
-            variantSpecs.push(`${key}: ${value}`);
+        if (!coreKeys.has(key) && !(key in dynamicCustomDetails)) {
+          const cleaned = cleanRawValue(value);
+          if (cleaned !== null) {
+            dynamicCustomDetails[key] = cleaned;
           }
         }
       });
 
       let finalProducts =
-        orderData.product_title || orderData.product_name || orderData.products;
+        cleanRawValue(orderData.product_title) ||
+        cleanRawValue(orderData.product_name) ||
+        cleanRawValue(orderData.products);
       if (!finalProducts) {
         const fallbackName =
           Array.isArray(products) && products.length > 0
             ? products[0].title || products[0].name
             : 'Ordered Product';
-        const variantSuffix = variantSpecs.length > 0 ? ` (${variantSpecs.join(', ')})` : '';
-        finalProducts = `${quantity}x ${fallbackName}${variantSuffix}`;
+        finalProducts = `${fallbackName}`;
+      }
+
+      // Resolve product_image from AI output or fallback to store inventory match
+      let finalProductImage =
+        typeof orderData.product_image === 'string' && orderData.product_image.trim().startsWith('http')
+          ? orderData.product_image.trim()
+          : null;
+
+      if (!finalProductImage && Array.isArray(products) && products.length > 0 && finalProducts) {
+        const lowerTitle = String(finalProducts).toLowerCase();
+        const matchedProd = products.find((p) => {
+          const prodTitle = p.name || p.title;
+          return prodTitle && lowerTitle.includes(String(prodTitle).toLowerCase());
+        });
+        if (matchedProd) {
+          let candidateImg = matchedProd.image_url || null;
+          if (!candidateImg && typeof matchedProd.images === 'string') {
+            candidateImg = matchedProd.images.split(',')[0].trim();
+          } else if (!candidateImg && Array.isArray(matchedProd.images) && matchedProd.images.length > 0) {
+            const firstImg = matchedProd.images[0];
+            candidateImg = typeof firstImg === 'string' ? firstImg : firstImg?.url || firstImg?.src || null;
+          }
+          if (typeof candidateImg === 'string' && candidateImg.startsWith('http')) {
+            finalProductImage = candidateImg;
+          }
+        }
       }
 
       const { error: orderInsertErr } = await supabase.from('orders').insert([
@@ -730,10 +830,13 @@ export const inboundWorker = new Worker(
           customer_phone: finalPhone,
           address: finalAddress,
           products: finalProducts,
+          product_image: finalProductImage,
+          quantity,
+          delivery_charge: deliveryCharge,
           total_amount: finalTotal,
+          channel: platform,
           status: 'pending',
           custom_details: dynamicCustomDetails,
-          delivery_charge: deliveryCharge,
         },
       ]);
 
@@ -742,13 +845,18 @@ export const inboundWorker = new Worker(
       }
 
       try {
-        await syncOrderToShopify(orgId, orderData);
+        await syncOrderToShopify(orgId, {
+          ...orderData,
+          order_id: generatedOrderId,
+          delivery_charge: deliveryCharge,
+          totalPrice: finalTotal,
+        });
       } catch (shopifyErr) {
         console.warn('[SHOPIFY SYNC WARNING]:', shopifyErr.message);
       }
 
       try {
-        const alertMsg = `🛍️ New Order Received (${platform.toUpperCase()})!\n🆔 Order: ${generatedOrderId}\n👤 Customer: ${finalCustomerName}\n📞 Phone: ${finalPhone || 'N/A'}\n📦 Items: ${finalProducts}\n💰 Total: ${finalTotal}`;
+        const alertMsg = `🛍️ New Order Received (${platform.toUpperCase()})!\n🆔 Order: ${generatedOrderId}\n👤 Customer: ${finalCustomerName}\n📞 Phone: ${finalPhone || 'N/A'}\n📦 Items: ${finalProducts} (Qty: ${quantity})\n🚚 Delivery: ${deliveryCharge}\n💰 Total: ${finalTotal}`;
         await sendAlertToChannels(orgId, 'notifyOnOrderUpdate', alertMsg);
       } catch (alertErr) {
         console.warn('[ALERT CHANNELS WARNING]:', alertErr.message);

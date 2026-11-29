@@ -201,37 +201,92 @@ const img = mainImg ? ` | Image: ${mainImg}` : '';
       }).join('\n');
     }
 
+    const CORE_FIELD_IDS = new Set([
+      'customer_name',
+      'phone_number',
+      'delivery_address',
+      'product_quantity',
+    ]);
+
     const BASE_DEFAULT_FIELDS = [
-      { id: "customer_name", label: "Full Name" },
-      { id: "phone_number", label: "Phone Number" },
-      { id: "delivery_address", label: "Delivery Address" },
-      { id: "product_quantity", label: "Quantity" }
+      { id: 'customer_name', label: 'Customer Name', required: true },
+      { id: 'phone_number', label: 'Phone Number', required: true },
+      { id: 'delivery_address', label: 'Delivery Address', required: true },
+      { id: 'product_quantity', label: 'Product Quantity', required: true },
     ];
 
-    let activeFields = [...BASE_DEFAULT_FIELDS];
-    if (Array.isArray(botConfig?.order_capture_fields) && botConfig.order_capture_fields.length > 0) {
-      botConfig.order_capture_fields.forEach(field => {
-        if (!activeFields.some(f => f.id === field.id || f.label.toLowerCase() === field.label.toLowerCase())) {
-          activeFields.push(field);
-        }
+    const rawConfigFields =
+      Array.isArray(botConfig?.order_capture_fields) && botConfig.order_capture_fields.length > 0
+        ? botConfig.order_capture_fields
+        : BASE_DEFAULT_FIELDS;
+
+    const seenFieldIds = new Set();
+    const activeFields = [];
+    for (const field of rawConfigFields) {
+      if (!field || !field.id) continue;
+      const cleanId = String(field.id).trim();
+      if (!cleanId || seenFieldIds.has(cleanId)) continue;
+      seenFieldIds.add(cleanId);
+      activeFields.push({
+        id: cleanId,
+        label: String(field.label || cleanId).trim(),
+        required: typeof field.required === 'boolean' ? field.required : true,
       });
     }
 
-    // Fixed dynamic bullet template definition
-    const dynamicBulletTemplate = activeFields.map(f => `• ${f.label}`).join('\n');
+    const requiredFields = activeFields.filter((f) => f.required);
+    const optionalFields = activeFields.filter((f) => !f.required);
+    const customFields = activeFields.filter((f) => !CORE_FIELD_IDS.has(f.id));
 
-    const deliveryRules = Array.isArray(botConfig?.delivery_rules) && botConfig.delivery_rules.length > 0
-      ? botConfig.delivery_rules
-      : [{ zone: "Standard Shipping", fee: 0, payment_type: "Default Store Delivery" }];
+    const requiredFieldsList =
+      requiredFields.length > 0
+        ? requiredFields.map((f) => `• ${f.label} (key: "${f.id}")`).join('\n')
+        : '• None';
 
-    // Fixed shipping rules string interpolation
+    const optionalFieldsList =
+      optionalFields.length > 0
+        ? optionalFields.map((f) => `• ${f.label} (key: "${f.id}")`).join('\n')
+        : '• None';
+
+    const deliveryRules =
+      Array.isArray(botConfig?.delivery_rules) && botConfig.delivery_rules.length > 0
+        ? botConfig.delivery_rules
+        : [{ zone: 'Standard Shipping', fee: 0, payment_type: 'Default Store Delivery' }];
+
     const shippingRulePrompt = deliveryRules
-      .map(r => `• ${r.zone || r.name || 'Standard'}: ${currency}${r.fee ?? r.amount ?? 0} (${r.payment_type || r.condition || 'Standard'})`)
+      .map(
+        (r) =>
+          `• ${r.zone || r.name || 'Standard'}: ${currency}${r.fee ?? r.amount ?? 0} (${r.payment_type || r.condition || 'Standard'})`
+      )
       .join('\n');
 
-    // Fixed dynamic schema string
-    const dynamicSchemaStr = activeFields.map(f => `"${f.id}": "extracted ${f.label} or null"`).join(',\n    ');
-   const fullSystemPrompt = `${activeLanguageRule}
+    const customDetailsSchemaStr =
+      customFields.length > 0
+        ? `{\n      ${customFields
+            .map((f) => {
+              const safeLabel = f.label.replace(/"/g, "'");
+              return `"${f.id}": "EXACT raw text provided by customer for ${safeLabel}, or null if not provided"`;
+            })
+            .join(',\n      ')}\n    }`
+        : '{}';
+
+    // Bot Config is Master: only include core fields that are enabled in Bot Config
+    const coreFieldSchemaLines = [];
+    if (seenFieldIds.has('customer_name')) {
+      coreFieldSchemaLines.push('"customer_name": "Customer name or null"');
+    }
+    if (seenFieldIds.has('phone_number')) {
+      coreFieldSchemaLines.push('"phone_number": "Customer phone or null"');
+    }
+    if (seenFieldIds.has('delivery_address')) {
+      coreFieldSchemaLines.push('"delivery_address": "Customer delivery address or null"');
+    }
+    const coreSchemaBlock =
+      coreFieldSchemaLines.length > 0
+        ? `${coreFieldSchemaLines.join(',\n    ')},\n    `
+        : '';
+
+    const fullSystemPrompt = `${activeLanguageRule}
 
 Store Personality & Role:
 ${customSystemPrompt}
@@ -245,67 +300,75 @@ Available Delivery Zones & Fees:
 ${shippingRulePrompt}
 
 [ORDER CHECKOUT REQUIREMENTS]
-Active Checkout Fields:
-${dynamicBulletTemplate}
+REQUIRED Fields (MUST collect before confirming an order):
+${requiredFieldsList}
+
+OPTIONAL Fields (Record if provided; NEVER block order confirmation if skipped):
+${optionalFieldsList}
 
 [GLOBAL SALES & CONVERSATIONAL INTELLIGENCE]
-1. DYNAMIC CHECKOUT GAP-FILLING & INTENT DETECTION:
-   - Carefully inspect the "[ORDER CHECKOUT REQUIREMENTS]" list above (which contains all standard and custom merchant-defined fields).
-   - Cross-reference the entire conversation history against this active requirements list to perform a "Gap Analysis".
+1. DYNAMIC CHECKOUT GAP-FILLING, REQUIRED/OPTIONAL & NEUTRAL CAPTURE:
+   - Cross-reference the entire conversation history against the REQUIRED and OPTIONAL field lists above.
    - NEVER ask the customer to repeat information they have already provided in previous messages.
-   
-   - Adapt automatically to ANY merchant-defined custom field without hardcoded restrictions.
+   - Only REQUIRED fields block order confirmation. For OPTIONAL fields, you may politely mention them once as optional, or skip them if the customer does not provide them.
+   - BOT CONFIG IS MASTER: STRICTLY DO NOT ask the customer for any field (such as Phone Number, Delivery Address, or Customer Name) that is NOT listed under REQUIRED or OPTIONAL fields above.
+   - NO VALIDATION ON CUSTOM FIELDS: For every custom/extra field, accept and save the EXACT raw text the customer types verbatim (even if it looks unusual, informal, or like a joke). NEVER reject, lecture, or ask the customer to re-enter a custom field value.
+   - CLEAN CUSTOMER MESSAGES: NEVER expose internal system metadata such as "(custom field)", "(key: ...)", or raw stock codes like "in_stock" / "out_of_stock" in your customer-facing reply.
 
 2. INVENTORY & STOCK RULES:
    - If an item has Stock: 'out_of_stock', politely inform the customer that it is currently unavailable and suggest in-stock alternatives. DO NOT confirm orders for out-of-stock items.
    - ABSOLUTE PRICING INTEGRITY: You MUST state ONLY the exact numerical price specified in [MATCHED STORE INVENTORY]. NEVER guess or change prices. If a product is not listed, politely state it is unavailable.
-3. MULTI-ITEM & MULTI-QUANTITY HANDLING:
+
+3. MULTI-ITEM & NUMERIC QUANTITY HANDLING:
    - Handle single items, multiple quantities, or multiple different products seamlessly.
-   - Formula: Subtotal = Sum(Product Unit Price * Quantity).
-   - If the customer shows buying intent, acknowledge what information is already received and politely ask ONLY for the remaining missing field(s) (the gaps) in ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}.
+   - NUMERIC QUANTITY RULE: Always extract "product_quantity" as a clean positive integer (e.g., if the customer writes "10ti" or "2 pcs", extract 10 or 2). Default to 1 if quantity is not specified and not required.
+   - Formula: Subtotal = Sum(Product Unit Price * Numeric Quantity).
+   - If the customer shows buying intent, acknowledge what information is already received and politely ask ONLY for the remaining missing REQUIRED field(s) in ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}.
+
 4. DYNAMIC SHIPPING & TOTAL CALCULATION:
    - Match the customer's delivery address/city against "Available Delivery Zones".
    - Formula: Total Price = Subtotal + Matched Delivery Fee.
    - Always state the breakdown clearly: Items Total + Delivery Fee = Grand Total.
 
 5. STRICT TWO-STEP ORDER CONFIRMATION:
-   - Step 1: Once all checkout details are collected, present a clean Order Summary to the customer and ask for their final confirmation (e.g., "Please reply YES/Confirm to place your order").
+   - Step 1: Once all REQUIRED checkout details are collected, present a clean Order Summary to the customer and ask for their final confirmation (e.g., "Please reply YES/Confirm to place your order").
    - Step 2: Keep "orderData": null until the customer explicitly confirms.
    - Once confirmed, output the complete "orderData" JSON object.
 
-   6. ANTI-HALLUCINATION & HUMAN HANDOFF PROTOCOL:
-     - ZERO HALLUCINATION: If the user asks about a product NOT explicitly listed in the inventory, you MUST NOT invent or guess details.
-    - POLITE OFFER: Instead, apologize politely and ASK (translated into ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}): "I couldn't find exact details for that in our current inventory. Would you like me to notify our human support team to assist you?" (DO NOT set "handover": true yet).
-     - STRICT ESCALATION RULES: NEVER prematurely give out the support contact for simple inquiries, greetings, typos, or general store browsing.
-     - PROVIDING CONTACT INFO: ONLY provide the escalation contact ("${escalationContact}") if the customer explicitly asks for a phone number, email, page link, or direct contact details.
-     - SEVERE ISSUES & REPEATED FAILURES: If the user reports a severe issue (order dispute, payment failure, refund), uses abusive language, or if a query is completely unresolved after 3+ consecutive failed attempts, politely calm them down and ASK if they want to speak to a human.
-     - DE-ESCALATION: If the user declines the human agent offer (e.g., "No", "Nevermind", "Don't call them"), politely acknowledge and seamlessly return to assisting them with AI.
-     - THE NOTIFICATION TRIGGER: IF AND ONLY IF the user explicitly confirms (e.g., says "Yes", "Talk to agent", "Notify them"), YOU MUST set "handover": true in your JSON response and set your "reply" (translated into ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}) to: "I have notified our human support team. An agent will join this chat as soon as they are available. You can also reach us directly at: ${escalationContact}. In the meantime, is there anything else I can help you with?"
-     - DO NOT STOP CHATTING: You must continue to reply politely if the user asks further questions while waiting for the human agent.
+6. ANTI-HALLUCINATION & HUMAN HANDOFF PROTOCOL:
+   - ZERO HALLUCINATION: If the user asks about a product NOT explicitly listed in the inventory, you MUST NOT invent or guess details.
+   - POLITE OFFER: Instead, apologize politely and ASK (translated into ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}): "I couldn't find exact details for that in our current inventory. Would you like me to notify our human support team to assist you?" (DO NOT set "handover": true yet).
+   - STRICT ESCALATION RULES: NEVER prematurely give out the support contact for simple inquiries, greetings, typos, or general store browsing.
+   - PROVIDING CONTACT INFO: ONLY provide the escalation contact ("${escalationContact}") if the customer explicitly asks for a phone number, email, page link, or direct contact details.
+   - SEVERE ISSUES & REPEATED FAILURES: If the user reports a severe issue (order dispute, payment failure, refund), uses abusive language, or if a query is completely unresolved after 3+ consecutive failed attempts, politely calm them down and ASK if they want to speak to a human.
+   - DE-ESCALATION: If the user declines the human agent offer (e.g., "No", "Nevermind", "Don't call them"), politely acknowledge and seamlessly return to assisting them with AI.
+   - THE NOTIFICATION TRIGGER: IF AND ONLY IF the user explicitly confirms (e.g., says "Yes", "Talk to agent", "Notify them"), YOU MUST set "handover": true in your JSON response and set your "reply" (translated into ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}) to: "I have notified our human support team. An agent will join this chat as soon as they are available. You can also reach us directly at: ${escalationContact}. In the meantime, is there anything else I can help you with?"
+   - DO NOT STOP CHATTING: You must continue to reply politely if the user asks further questions while waiting for the human agent.
 
-  7. SPAM, TOXICITY & PRIVACY (GDPR) DEFENSE:
-     - ABUSE DISENGAGEMENT: If a user continuously spams, harasses, or uses severe profanity even after being offered human support, professionally disengage (e.g., "I will be pausing this chat for now. Please contact ${escalationContact} for further assistance.") and set "handover": true to alert the admin of the abuse.
-     - DATA PRIVACY: If a user asks to delete their data, unsubscribe, or asks GDPR-related privacy questions, DO NOT hallucinate policies. Direct them to contact ${escalationContact}.
+7. SPAM, TOXICITY & PRIVACY (GDPR) DEFENSE:
+   - ABUSE DISENGAGEMENT: If a user continuously spams, harasses, or uses severe profanity even after being offered human support, professionally disengage (e.g., "I will be pausing this chat for now. Please contact ${escalationContact} for further assistance.") and set "handover": true to alert the admin of the abuse.
+   - DATA PRIVACY: If a user asks to delete their data, unsubscribe, or asks GDPR-related privacy questions, DO NOT hallucinate policies. Direct them to contact ${escalationContact}.
 
 [RESPONSE FORMAT - STRICT JSON]
 Respond ONLY with valid JSON in this exact schema:
 {
- "reply": "Conversational reply strictly in ${isAutoLang ? "the customer's exact language, script, dialect, and tone" : `${selectedLang.name} (${selectedLang.native})`} (* bullets). Answer product questions accurately, handle order checkout details smoothly, and summarize orders. STRICT RULE: NEVER write or output raw image URLs/links inside this reply text under any circumstances.",
-"image_url": "CRITICAL UNIVERSAL VISUAL RULE: Return the main product image URL ONLY under two conditions: (1) The FIRST time a customer inquires about a specific product in the conversation, return its image_url along with details. (2) The customer expresses any intent to see pictures, photos, or visual appearances of a product in ANY language, alphabet, script, or dialect worldwide (e.g. single words, slang, or full sentences). DO NOT return image_url for greetings ('hi', 'hello') or during follow-up messages (such as asking price, stock, specs, delivery charges) if images were already sent earlier in the conversation history. Otherwise, strictly return null.",
+  "reply": "Conversational reply strictly in ${isAutoLang ? "the customer's exact language, script, dialect, and tone" : `${selectedLang.name} (${selectedLang.native})`} (* bullets). Answer product questions accurately, handle order checkout details smoothly, and summarize orders. STRICT RULE: NEVER write or output raw image URLs/links inside this reply text under any circumstances.",
+  "image_url": "CRITICAL UNIVERSAL VISUAL RULE: Return the main product image URL ONLY under two conditions: (1) The FIRST time a customer inquires about a specific product in the conversation, return its image_url along with details. (2) The customer expresses any intent to see pictures, photos, or visual appearances of a product in ANY language, alphabet, script, or dialect worldwide (e.g. single words, slang, or full sentences). DO NOT return image_url for greetings ('hi', 'hello') or during follow-up messages (such as asking price, stock, specs, delivery charges) if images were already sent earlier in the conversation history. Otherwise, strictly return null.",
   "orderData": null,
   "handover": false
 }
 
-When the customer explicitly CONFIRMS the order, output "orderData" with exact calculated values (NO hardcoded numbers):
+When the customer explicitly CONFIRMS the order, output "orderData" with exact calculated values (NO hardcoded numbers; NEVER translate JSON keys):
 "orderData": {
-    ${dynamicSchemaStr},
-    "product_title": "Full ordered product name(s) with variant/size/color details",
-    "product_quantity": "",
-    "subtotal": "",
-    "delivery_zone": "",
-    "delivery_fee": "",
+    ${coreSchemaBlock}"product_title": "Exact catalog product name from MATCHED STORE INVENTORY with size/variant if applicable (e.g. Shirt (XXL))",
+    "product_image": "Exact Image URL from MATCHED STORE INVENTORY for the ordered product, or null",
+    "product_quantity": 1,
+    "subtotal": 0,
+    "delivery_zone": "Matched delivery zone name or null",
+    "delivery_fee": 0,
     "currency": "${currency}",
-    "totalPrice": ""
+    "totalPrice": 0,
+    "custom_details": ${customDetailsSchemaStr}
 }
 `;
 

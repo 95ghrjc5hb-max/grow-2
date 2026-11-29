@@ -6,8 +6,23 @@ const PROTECTED_ORDER_FIELDS = new Set([
   'org_id',
   'workspace_id',
   'user_id',
-  'created_at'
+  'order_id',
+  'created_at',
 ]);
+
+const EDITABLE_ORDER_COLUMNS = new Set([
+  'customer_name',
+  'customer_phone',
+  'address',
+  'products',
+  'quantity',
+  'delivery_charge',
+  'total_amount',
+  'status',
+  'custom_details',
+]);
+
+const ALLOWED_DELETE_ROLES = new Set(['owner', 'admin']);
 
 const getUserId = (req) => req.user?.id || req.user?.userId || req.user?.sub || null;
 
@@ -44,7 +59,39 @@ const resolveVerifiedOrgId = async (req) => {
   }
 };
 
-// 1. Get all orders belonging strictly to the authenticated organization
+// Resolve user's workspace role for RBAC (Owner/Admin hard-delete protection)
+const resolveUserRole = async (userId, orgId) => {
+  try {
+    const { data: member, error: memberErr } = await supabase
+      .from('organization_members')
+      .select('role')
+      .eq('org_id', orgId)
+      .eq('user_id', userId)
+      .limit(1)
+      .maybeSingle();
+
+    if (!memberErr && member?.role) {
+      return String(member.role).trim().toLowerCase();
+    }
+
+    // Fallback for solo founder accounts without organization_members rows yet
+    const { count, error: countErr } = await supabase
+      .from('organization_members')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('org_id', orgId);
+
+    if (!countErr && count === 0) {
+      return 'owner';
+    }
+
+    return 'member';
+  } catch (err) {
+    console.error('[ROLE RESOLUTION ERROR]:', err.message);
+    return 'member';
+  }
+};
+
+// 1. Get all orders belonging strictly to the authenticated organization + Bot Config mirror metadata
 export const getOrders = async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -57,17 +104,38 @@ export const getOrders = async (req, res) => {
       return res.status(403).json({ success: false, error: 'No active organization found.' });
     }
 
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('org_id', orgId)
-      .order('created_at', { ascending: false });
+    const [ordersResult, botConfigResult, userRole] = await Promise.all([
+      supabase
+        .from('orders')
+        .select('*')
+        .eq('org_id', orgId)
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('bot_configs')
+        .select('order_capture_fields, currency_symbol')
+        .eq('org_id', orgId)
+        .limit(1)
+        .maybeSingle(),
+      resolveUserRole(userId, orgId),
+    ]);
 
-    if (error) throw error;
+    if (ordersResult.error) throw ordersResult.error;
+
+    const botConfig = botConfigResult.error ? null : botConfigResult.data;
+    const orderCaptureFields = Array.isArray(botConfig?.order_capture_fields)
+      ? botConfig.order_capture_fields
+      : [];
+    const currencySymbol = botConfig?.currency_symbol || '$';
 
     return res.status(200).json({
       success: true,
-      data: orders || []
+      data: ordersResult.data || [],
+      meta: {
+        order_capture_fields: orderCaptureFields,
+        currency_symbol: currencySymbol,
+        user_role: userRole,
+        can_delete: ALLOWED_DELETE_ROLES.has(userRole),
+      },
     });
   } catch (error) {
     console.error('[ORDER FETCH ERROR]:', error.message);
@@ -121,7 +189,7 @@ export const updateOrderStatus = async (req, res) => {
       sendOrderStatusNotification(orgId, {
         order: data,
         previousStatus: existing.status,
-        newStatus: cleanStatus
+        newStatus: cleanStatus,
       }).catch((err) => console.error('[ORDER STATUS NOTIFY ERROR]:', err.message));
     }
 
@@ -132,7 +200,7 @@ export const updateOrderStatus = async (req, res) => {
   }
 };
 
-// 3. Edit full order details + dispatch Slack/Discord alert if status changed
+// 3. Edit full order details (core + safe custom_details merge) + dispatch Slack/Discord alert if status changed
 export const updateOrder = async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -154,35 +222,82 @@ export const updateOrder = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid update payload.' });
     }
 
+    // Fetch existing order first for tenant verification, status diff, and hidden custom_details preservation
+    const { data: existing, error: fetchErr } = await supabase
+      .from('orders')
+      .select('id, status, custom_details')
+      .eq('id', id)
+      .eq('org_id', orgId)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Order not found.' });
+    }
+
     const updatePayload = {};
     for (const [key, value] of Object.entries(req.body)) {
-      if (!PROTECTED_ORDER_FIELDS.has(key) && value !== undefined) {
-        updatePayload[key] = value;
+      if (PROTECTED_ORDER_FIELDS.has(key) || !EDITABLE_ORDER_COLUMNS.has(key) || value === undefined) {
+        continue;
+      }
+
+      if (key === 'quantity') {
+        const parsedQty = parseInt(value, 10);
+        if (!Number.isFinite(parsedQty) || parsedQty < 1) {
+          return res.status(400).json({ success: false, error: 'Quantity must be a whole number of 1 or more.' });
+        }
+        updatePayload.quantity = parsedQty;
+      } else if (key === 'delivery_charge') {
+        const parsedFee = parseFloat(value);
+        if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+          return res.status(400).json({ success: false, error: 'Delivery charge must be 0 or greater.' });
+        }
+        updatePayload.delivery_charge = parsedFee;
+      } else if (key === 'total_amount') {
+        const parsedTotal = parseFloat(value);
+        if (!Number.isFinite(parsedTotal) || parsedTotal < 0) {
+          return res.status(400).json({ success: false, error: 'Total amount must be 0 or greater.' });
+        }
+        updatePayload.total_amount = parsedTotal;
+      } else if (key === 'status') {
+        const cleanStatus = typeof value === 'string' ? value.trim() : '';
+        if (!cleanStatus || cleanStatus.length > 64) {
+          return res.status(400).json({ success: false, error: 'Invalid order status.' });
+        }
+        updatePayload.status = cleanStatus;
+      } else if (key === 'custom_details') {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+          return res.status(400).json({ success: false, error: 'custom_details must be an object.' });
+        }
+        // Preserve hidden custom fields stored in DB while updating edited fields
+        const mergedCustomDetails = {
+          ...(existing.custom_details &&
+          typeof existing.custom_details === 'object' &&
+          !Array.isArray(existing.custom_details)
+            ? existing.custom_details
+            : {}),
+        };
+
+        for (const [customKey, customVal] of Object.entries(value)) {
+          if (customVal === null || customVal === undefined || String(customVal).trim() === '') {
+            delete mergedCustomDetails[customKey];
+          } else {
+            mergedCustomDetails[customKey] =
+              typeof customVal === 'object' ? JSON.stringify(customVal) : String(customVal).trim();
+          }
+        }
+
+        updatePayload.custom_details = mergedCustomDetails;
+      } else if (key === 'customer_phone' || key === 'address') {
+        const trimmed = value === null ? '' : String(value).trim();
+        updatePayload[key] = trimmed || null;
+      } else {
+        updatePayload[key] = value === null ? '' : String(value).trim();
       }
     }
 
     if (Object.keys(updatePayload).length === 0) {
       return res.status(400).json({ success: false, error: 'No editable fields provided.' });
-    }
-
-    const incomingStatus =
-      typeof updatePayload.status === 'string' ? updatePayload.status.trim() : null;
-
-    let previousStatus = null;
-    if (incomingStatus) {
-      const { data: existing, error: fetchErr } = await supabase
-        .from('orders')
-        .select('id, status')
-        .eq('id', id)
-        .eq('org_id', orgId)
-        .maybeSingle();
-
-      if (fetchErr) throw fetchErr;
-      if (!existing) {
-        return res.status(404).json({ success: false, error: 'Order not found.' });
-      }
-      previousStatus = existing.status;
-      updatePayload.status = incomingStatus;
     }
 
     updatePayload.updated_at = new Date().toISOString();
@@ -200,11 +315,11 @@ export const updateOrder = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Order not found.' });
     }
 
-    if (incomingStatus && String(previousStatus || '').trim() !== incomingStatus) {
+    if (updatePayload.status && String(existing.status || '').trim() !== updatePayload.status) {
       sendOrderStatusNotification(orgId, {
         order: data,
-        previousStatus,
-        newStatus: incomingStatus
+        previousStatus: existing.status,
+        newStatus: updatePayload.status,
       }).catch((err) => console.error('[ORDER UPDATE NOTIFY ERROR]:', err.message));
     }
 
@@ -212,5 +327,55 @@ export const updateOrder = async (req, res) => {
   } catch (error) {
     console.error('[ORDER UPDATE ERROR]:', error.message);
     return res.status(500).json({ success: false, error: 'Failed to update order.' });
+  }
+};
+
+// 4. Hard delete an order permanently (Owner / Admin only)
+export const deleteOrder = async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+
+    const orgId = await resolveVerifiedOrgId(req);
+    if (!orgId) {
+      return res.status(403).json({ success: false, error: 'No active organization found.' });
+    }
+
+    const userRole = await resolveUserRole(userId, orgId);
+    if (!ALLOWED_DELETE_ROLES.has(userRole)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only workspace Owners and Admins can permanently delete orders.',
+      });
+    }
+
+    const { id } = req.params;
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'Order ID is required.' });
+    }
+
+    const { data, error } = await supabase
+      .from('orders')
+      .delete()
+      .eq('id', id)
+      .eq('org_id', orgId)
+      .select('id, order_id')
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!data) {
+      return res.status(404).json({ success: false, error: 'Order not found.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      deletedId: data.id,
+      order_id: data.order_id,
+    });
+  } catch (error) {
+    console.error('[ORDER DELETE ERROR]:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to delete order.' });
   }
 };
