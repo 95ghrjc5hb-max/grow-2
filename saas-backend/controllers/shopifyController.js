@@ -446,6 +446,14 @@ export const handleShopifyCallback = async (req, res) => {
       }
     }
 
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/+$/, '');
+
+    // Grow ড্যাশবোর্ড থেকে কানেক্ট করলে সরাসরি ড্যাশবোর্ডে ফিরে যাবে
+    if (stateData.o) {
+      return res.redirect(`${frontendUrl}/integrations?shopify=connected`);
+    }
+
+    // Shopify App Store বা Automated Check থেকে ইনস্টল হলে Shopify Admin-এ যাবে
     const sanitizedHost = host
       ? encodeURIComponent(String(host))
       : encodeURIComponent(Buffer.from(`${cleanShopDomain}/admin`).toString('base64'));
