@@ -1,7 +1,7 @@
 # Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
 
 client_id = "c709f2e5a7caf3ee3c43d66deaedaebf"
-name = "grow-thame-app"
+name = "GrowCore AI Chatbot"
 application_url = "https://api.growcorebot.com"
 embedded = false
 

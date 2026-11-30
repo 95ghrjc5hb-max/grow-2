@@ -378,7 +378,7 @@ const handleWhatsAppCodeExchange = async (code) => {
       toast({ title: "Authentication error", variant: "destructive" });
       return;
     }
-    window.location.href = `${API_BASE_URL}/auth/shopify?shop=${cleanDomain}&token=${encodeURIComponent(token)}`;
+    window.location.href = `${API_BASE_URL}/v1/shopify/auth?shop=${encodeURIComponent(cleanDomain)}&token=${encodeURIComponent(token)}`;
   };
 
   if (loading) {
