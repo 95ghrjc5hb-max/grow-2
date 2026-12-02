@@ -448,18 +448,11 @@ export const handleShopifyCallback = async (req, res) => {
 
     const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/+$/, '');
 
-    // Grow ড্যাশবোর্ড থেকে কানেক্ট করলে সরাসরি ড্যাশবোর্ডে ফিরে যাবে
     if (stateData.o) {
       return res.redirect(`${frontendUrl}/integrations?shopify=connected`);
     }
 
-    // Shopify App Store বা Automated Check থেকে ইনস্টল হলে Shopify Admin-এ যাবে
-    const sanitizedHost = host
-      ? encodeURIComponent(String(host))
-      : encodeURIComponent(Buffer.from(`${cleanShopDomain}/admin`).toString('base64'));
-    const shopifyAdminUrl = `https://${cleanShopDomain}/admin/apps/${encodeURIComponent(clientId)}?host=${sanitizedHost}`;
-
-    return res.redirect(shopifyAdminUrl);
+    return res.redirect(`${frontendUrl}/integrations?shop=${encodeURIComponent(cleanShopDomain)}&shopify=connected`);
   } catch (error) {
     console.error('[shopifyController] Callback Fatal Error:', error.message);
     return res.status(500).send('OAuth callback processing failed. Please close this window and try again.');
