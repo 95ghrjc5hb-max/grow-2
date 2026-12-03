@@ -32,6 +32,56 @@ export function resolveShopifyPlan(rawPlanName) {
 
 // Local-dev-only fallback if local Redis is not running (Production strictly requires Redis)
 const devUsedKeysFallback = new Map();
+const devBillingStatesFallback = new Map();
+
+async function saveBillingState(stateId, payloadObj, ttlMs) {
+  const redisKey = `shopify:billing:state:${stateId}`;
+  const serialized = JSON.stringify(payloadObj);
+  try {
+    await redisCommandWithTimeout(() =>
+      redisConnection.set(redisKey, serialized, 'PX', ttlMs)
+    );
+  } catch (err) {
+    if (IS_PRODUCTION) {
+      console.error('[SHOPIFY REDIS ERROR] Billing state save failed:', err.message);
+      throw new Error('Billing state storage unavailable.');
+    }
+    devBillingStatesFallback.set(redisKey, { data: payloadObj, exp: Date.now() + ttlMs });
+  }
+}
+
+async function loadBillingState(stateId) {
+  const redisKey = `shopify:billing:state:${stateId}`;
+  let raw = null;
+  try {
+    raw = await redisCommandWithTimeout(() => redisConnection.get(redisKey));
+  } catch (err) {
+    if (IS_PRODUCTION) {
+      console.error('[SHOPIFY REDIS ERROR] Billing state load failed:', err.message);
+      throw new Error('Billing state verification unavailable.');
+    }
+    const entry = devBillingStatesFallback.get(redisKey);
+    if (entry && Date.now() <= entry.exp) return entry.data;
+    devBillingStatesFallback.delete(redisKey);
+    return null;
+  }
+
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function deleteBillingState(stateId) {
+  const redisKey = `shopify:billing:state:${stateId}`;
+  try {
+    await redisCommandWithTimeout(() => redisConnection.del(redisKey));
+  } catch {
+    devBillingStatesFallback.delete(redisKey);
+  }
+}
 
 async function redisCommandWithTimeout(fn, timeoutMs = 2000) {
   return Promise.race([
@@ -199,13 +249,20 @@ async function resolveOrgIdFromSupabaseToken(jwtToken) {
   return profile?.org_id || null;
 }
 
-function buildSignedBillingReturnUrl(workspaceId, planConfig) {
+
+async function buildSignedBillingReturnUrl(workspaceId, planConfig) {
   const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/+$/, '');
-  const billingState = signStateToken(
-    { o: workspaceId, planKey: planConfig.key, t: 'shopify_billing' },
-    BILLING_STATE_TTL_MS
-  );
-  return `${backendUrl}/api/v1/shopify/billing/callback?billing_state=${encodeURIComponent(billingState)}`;
+  const stateId = crypto.randomBytes(24).toString('base64url');
+  const statePayload = {
+    o: workspaceId,
+    planKey: planConfig.key,
+    t: 'shopify_billing',
+    exp: Date.now() + BILLING_STATE_TTL_MS,
+    n: stateId
+  };
+
+  await saveBillingState(stateId, statePayload, BILLING_STATE_TTL_MS);
+  return `${backendUrl}/api/v1/shopify/billing/callback?bs=${encodeURIComponent(stateId)}`;
 }
 
 // =========================================================================
@@ -780,23 +837,35 @@ export const handleShopifyBillingCallback = async (req, res) => {
   const frontendUrl = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/+$/, '');
 
   try {
-    const { charge_id, billing_state } = req.query;
+   const { charge_id, bs, billing_state } = req.query;
     const cleanChargeId = String(charge_id || '').trim();
+    const cleanBs = typeof bs === 'string' ? bs.trim() : '';
 
-    if (!/^\d+$/.test(cleanChargeId) || !billing_state) {
-      console.warn('[Shopify Billing Callback] Missing or invalid charge_id / billing_state');
+    if (!/^\d+$/.test(cleanChargeId) || (!cleanBs && !billing_state)) {
+      console.warn('[Shopify Billing Callback] Missing or invalid charge_id / billing state');
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
-    const stateData = verifyStateSignature(String(billing_state));
-    if (!stateData || stateData.t !== 'shopify_billing') {
-      console.warn('[Shopify Billing Callback] Invalid or expired billing_state');
+    let stateData = null;
+    if (cleanBs) {
+      if (!/^[A-Za-z0-9_-]{16,64}$/.test(cleanBs)) {
+        console.warn('[Shopify Billing Callback] Malformed bs token');
+        return res.redirect(`${frontendUrl}/settings?billing=failed`);
+      }
+      stateData = await loadBillingState(cleanBs);
+    } else {
+      stateData = verifyStateSignature(String(billing_state));
+    }
+
+    if (!stateData || stateData.t !== 'shopify_billing' || !stateData.exp || Date.now() > stateData.exp) {
+      console.warn('[Shopify Billing Callback] Invalid or expired billing state');
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
-    const stateRedisKey = `shopify:billing:used:${stateData.n}`;
+    const stateNonce = stateData.n || cleanBs;
+    const stateRedisKey = `shopify:billing:used:${stateNonce}`;
     if (await isKeyConsumed(stateRedisKey)) {
-      console.warn('[Shopify Billing Callback] Replayed billing_state blocked');
+      console.warn('[Shopify Billing Callback] Replayed billing state blocked');
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
@@ -864,6 +933,9 @@ export const handleShopifyBillingCallback = async (req, res) => {
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
+    if (cleanBs) {
+      await deleteBillingState(cleanBs);
+    }
     // Upsert / Update billing_accounts safely (works even if row didn't exist yet)
     const { data: existingBilling } = await supabase
       .from('billing_accounts')
