@@ -335,7 +335,11 @@ export const handleShopifyCallback = async (req, res) => {
       throw new Error('Failed to retrieve access token from Shopify.');
     }
 
-    console.log('[shopifyController] Access Token acquired for shop:', cleanShopDomain);
+    console.log('[shopifyController] Access Token acquired for shop:', cleanShopDomain, {
+      scope: tokenResponse.data?.scope || null,
+      hasRefreshToken: Boolean(tokenResponse.data?.refresh_token),
+      expiresIn: tokenResponse.data?.expires_in || null
+    });
 
     // Step E: Save integration & sync products ONLY when linked to a verified Grow org_id
     if (targetOrgId) {
@@ -409,7 +413,11 @@ export const handleShopifyCallback = async (req, res) => {
 
           console.log(`[shopifyController] Auto-sync completed for ${shopifyProducts.length} items`);
         } catch (syncErr) {
-          console.error('[shopifyController] Background product sync error:', syncErr.message);
+          console.error(
+            '[shopifyController] Background product sync error:',
+            syncErr.response?.status,
+            JSON.stringify(syncErr.response?.data || syncErr.message)
+          );
         }
       })();
     } else {
@@ -938,7 +946,11 @@ export const createShopifyBillingSubscription = async (req, res) => {
 
     return res.status(200).json({ success: true, confirmationUrl });
   } catch (error) {
-    console.error('[Shopify Billing Controller Error]:', error.message);
+    console.error(
+      '[Shopify Billing Controller Error]:',
+      error.response?.status,
+      JSON.stringify(error.response?.data || error.message)
+    );
     return res.status(500).json({
       success: false,
       error: 'Failed to create Shopify subscription.'
