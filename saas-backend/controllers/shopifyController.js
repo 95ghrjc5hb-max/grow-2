@@ -1040,8 +1040,13 @@ export const createShopifyBillingSubscription = async (req, res) => {
       });
     }
 
-    const validToken = await shopifyService.getValidShopifyAccessToken(integration);
-    const returnUrl = buildSignedBillingReturnUrl(workspaceId, planConfig);
+   const validToken = await shopifyService.getValidShopifyAccessToken(integration);
+    const returnUrl = await buildSignedBillingReturnUrl(workspaceId, planConfig);
+    console.log('[Shopify Billing Debug] returnUrl:', {
+      type: typeof returnUrl,
+      length: returnUrl?.length,
+      value: returnUrl
+    });
 
     const confirmationUrl = await shopifyService.createShopifySubscription(
       shopDomain,
