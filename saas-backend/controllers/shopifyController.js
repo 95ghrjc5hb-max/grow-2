@@ -319,42 +319,78 @@ export const handleShopifyCallback = async (req, res) => {
       targetOrgId = existingShop?.org_id || null;
     }
 
-    // Step D: Exchange code with Shopify for permanent access token
+    // Step D: Exchange code with Shopify for expiring offline access token + refresh token
+    const tokenParams = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code: String(code),
+      expiring: '1'
+    });
+
     const tokenResponse = await axios.post(
       `https://${cleanShopDomain}/admin/oauth/access_token`,
+      tokenParams.toString(),
       {
-        client_id: clientId,
-        client_secret: clientSecret,
-        code
-      },
-      { timeout: 15000 }
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        timeout: 15000
+      }
     );
 
     const accessToken = tokenResponse.data?.access_token;
+    const refreshToken = tokenResponse.data?.refresh_token || null;
+    const expiresIn = Number(tokenResponse.data?.expires_in) || null;
+    const refreshTokenExpiresIn = Number(tokenResponse.data?.refresh_token_expires_in) || null;
+
     if (!accessToken) {
       throw new Error('Failed to retrieve access token from Shopify.');
     }
 
     console.log('[shopifyController] Access Token acquired for shop:', cleanShopDomain, {
       scope: tokenResponse.data?.scope || null,
-      hasRefreshToken: Boolean(tokenResponse.data?.refresh_token),
-      expiresIn: tokenResponse.data?.expires_in || null
+      hasRefreshToken: Boolean(refreshToken),
+      expiresIn
     });
 
     // Step E: Save integration & sync products ONLY when linked to a verified Grow org_id
     if (targetOrgId) {
       const { data: existingInteg } = await supabase
         .from('integrations')
-        .select('id')
+        .select('id, credentials')
         .eq('org_id', targetOrgId)
         .eq('platform', 'shopify')
         .maybeSingle();
+
+      const mergedCredentials =
+        existingInteg?.credentials && typeof existingInteg.credentials === 'object'
+          ? { ...existingInteg.credentials }
+          : {};
+
+      if (refreshToken) {
+        mergedCredentials.refresh_token = encryptToken(refreshToken);
+      } else {
+        delete mergedCredentials.refresh_token;
+      }
+
+      if (expiresIn) {
+        mergedCredentials.token_expires_at = new Date(Date.now() + expiresIn * 1000).toISOString();
+      } else {
+        delete mergedCredentials.token_expires_at;
+      }
+
+      if (refreshTokenExpiresIn) {
+        mergedCredentials.refresh_token_expires_at = new Date(
+          Date.now() + refreshTokenExpiresIn * 1000
+        ).toISOString();
+      } else {
+        delete mergedCredentials.refresh_token_expires_at;
+      }
 
       const integrationPayload = {
         org_id: targetOrgId,
         platform: 'shopify',
         page_id: cleanShopDomain,
         access_token: encryptToken(accessToken),
+        credentials: mergedCredentials,
         is_connected: true,
         status: 'connected',
         updated_at: new Date().toISOString()
@@ -770,25 +806,25 @@ export const handleShopifyBillingCallback = async (req, res) => {
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
 
-    // Fetch store's Shopify credentials from DB
+   // Fetch store's Shopify credentials from DB
     const { data: integration } = await supabase
       .from('integrations')
-      .select('access_token, page_id, credentials')
+      .select('id, org_id, access_token, page_id, credentials')
       .eq('platform', 'shopify')
       .eq('org_id', workspaceId)
       .maybeSingle();
 
     const shopDomain = shopifyService.normalizeShopifyDomain(integration?.page_id);
-    const rawToken = integration?.access_token || integration?.credentials?.access_token;
-
-    if (!shopDomain || !rawToken) {
+    if (!shopDomain || (!integration?.access_token && !integration?.credentials?.access_token)) {
       return res.redirect(`${frontendUrl}/settings?billing=failed`);
     }
+
+    const validToken = await shopifyService.getValidShopifyAccessToken(integration);
 
     // Live verification against Shopify Admin GraphQL API
     const subscription = await shopifyService.verifyShopifySubscriptionCharge(
       shopDomain,
-      rawToken,
+      validToken,
       cleanChargeId
     );
 
@@ -906,9 +942,9 @@ export const createShopifyBillingSubscription = async (req, res) => {
       });
     }
 
-    const { data: integration, error } = await supabase
+   const { data: integration, error } = await supabase
       .from('integrations')
-      .select('access_token, page_id, credentials')
+      .select('id, org_id, access_token, page_id, credentials')
       .eq('platform', 'shopify')
       .eq('org_id', workspaceId)
       .maybeSingle();
@@ -925,20 +961,19 @@ export const createShopifyBillingSubscription = async (req, res) => {
     }
 
     const shopDomain = shopifyService.normalizeShopifyDomain(integration.page_id);
-    const rawToken = integration.access_token || integration.credentials?.access_token;
-
-    if (!shopDomain || !rawToken) {
+    if (!shopDomain || (!integration.access_token && !integration.credentials?.access_token)) {
       return res.status(400).json({
         success: false,
         error: 'Shopify store credentials missing in database.'
       });
     }
 
+    const validToken = await shopifyService.getValidShopifyAccessToken(integration);
     const returnUrl = buildSignedBillingReturnUrl(workspaceId, planConfig);
 
     const confirmationUrl = await shopifyService.createShopifySubscription(
       shopDomain,
-      rawToken,
+      validToken,
       planConfig.name,
       planConfig.price,
       returnUrl

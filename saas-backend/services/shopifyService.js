@@ -346,3 +346,95 @@ export const verifyShopifySubscriptionCharge = async (shopDomain, accessToken, c
     currencyCode
   };
 };
+
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000; // Refresh 5 mins before expiry
+
+// 6. Auto-Refresh Expiring Shopify Access Token when needed (returns encrypted token)
+export const getValidShopifyAccessToken = async (integration) => {
+  const cleanShop = assertValidShopDomain(integration?.page_id);
+  const rawAccessToken = integration?.access_token || integration?.credentials?.access_token;
+
+  if (!rawAccessToken) {
+    throw new Error('Shopify access token is missing.');
+  }
+
+  const expiresAtRaw = integration?.credentials?.token_expires_at;
+  const encryptedRefreshToken = integration?.credentials?.refresh_token;
+  const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+  const isExpiredOrExpiringSoon =
+    Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs - TOKEN_REFRESH_BUFFER_MS;
+
+  if (!isExpiredOrExpiringSoon || !encryptedRefreshToken) {
+    return rawAccessToken;
+  }
+
+  const clientId = process.env.SHOPIFY_CLIENT_ID || process.env.SHOPIFY_API_KEY;
+  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET || process.env.SHOPIFY_API_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error('Shopify app credentials are missing on server.');
+  }
+
+  const plainRefreshToken = decryptToken(encryptedRefreshToken);
+  const refreshParams = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: 'refresh_token',
+    refresh_token: plainRefreshToken
+  });
+
+  const tokenRes = await axios.post(
+    `https://${cleanShop}/admin/oauth/access_token`,
+    refreshParams.toString(),
+    {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: SHOPIFY_TIMEOUT_MS
+    }
+  );
+
+  const newAccessToken = tokenRes.data?.access_token;
+  if (!newAccessToken) {
+    throw new Error('Failed to refresh Shopify access token.');
+  }
+
+  const newRefreshToken = tokenRes.data?.refresh_token || plainRefreshToken;
+  const newExpiresIn = Number(tokenRes.data?.expires_in) || 3600;
+  const newRefreshExpiresIn = Number(tokenRes.data?.refresh_token_expires_in) || null;
+
+  const encryptedNewAccessToken = encryptToken(newAccessToken);
+  const existingCredentials =
+    integration?.credentials && typeof integration.credentials === 'object'
+      ? { ...integration.credentials }
+      : {};
+
+  const updatedCredentials = {
+    ...existingCredentials,
+    refresh_token: encryptToken(newRefreshToken),
+    token_expires_at: new Date(Date.now() + newExpiresIn * 1000).toISOString(),
+    ...(newRefreshExpiresIn
+      ? { refresh_token_expires_at: new Date(Date.now() + newRefreshExpiresIn * 1000).toISOString() }
+      : {})
+  };
+
+  if (integration?.id) {
+    await supabase
+      .from('integrations')
+      .update({
+        access_token: encryptedNewAccessToken,
+        credentials: updatedCredentials,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', integration.id);
+  } else if (integration?.org_id) {
+    await supabase
+      .from('integrations')
+      .update({
+        access_token: encryptedNewAccessToken,
+        credentials: updatedCredentials,
+        updated_at: new Date().toISOString()
+      })
+      .eq('org_id', integration.org_id)
+      .eq('platform', 'shopify');
+  }
+
+  return encryptedNewAccessToken;
+};
