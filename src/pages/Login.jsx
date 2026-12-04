@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { LogIn, Lock, Mail, Loader2, ArrowRight, ShieldAlert } from "lucide-react";
 import AuthLayout from "@/components/AuthLayout";
-import GoogleIcon from "@/components/GoogleIcon";
+import GoogleAuthButton from "@/components/GoogleAuthButton";
 import { toast } from "@/components/ui/use-toast";
 import { supabase } from "../supabaseClient";
 
@@ -58,26 +58,7 @@ export default function Login() {
   };
 
     
-  const handleGoogle = async () => {
-    try {
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: `${window.location.origin}/dashboard`,
-          queryParams: {
-            access_type: 'offline',
-            prompt: 'select_account' // Forces Google to display the account picker screen every time
-          }
-        },
-      });
-      if (error) throw error;
-    } catch (err) {
-      toast({
-        title: "Google Login Failed",
-        description: err.message || "Could not authenticate with Google.",
-      });
-    }
-  };
+  
 
   const handleFacebook = async () => {
     try {
@@ -113,15 +94,11 @@ export default function Login() {
     >
           {/* OAuth Buttons */}
         <div className="space-y-3 mb-6">
-          <Button
-            variant="outline"
-            type="button"
-            className="w-full h-12 bg-slate-900/40 border-slate-800 hover:bg-slate-800 text-slate-200 text-sm font-medium"
-            onClick={handleGoogle}
-          >
-            <GoogleIcon className="w-5 h-5 mr-2" />
-            Continue with Google
-          </Button>
+         <GoogleAuthButton
+            text="continue_with"
+            context="signin"
+            onSuccess={() => navigate(from, { replace: true })}
+          />
 
           <Button
             variant="outline"

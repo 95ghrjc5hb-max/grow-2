@@ -54,10 +54,12 @@ export const getIntegrations = async (req, res) => {
 
     // Never send raw or encrypted access_token/apiKey to frontend
     const safeIntegrations = (integrations || []).map(({ access_token, credentials, ...rest }) => {
-      const safeCredentials = credentials ? { ...credentials } : {};
+     const safeCredentials = credentials ? { ...credentials } : {};
       delete safeCredentials.apiKey;
       delete safeCredentials.access_token;
       delete safeCredentials.accessToken;
+      delete safeCredentials.refresh_token;
+      delete safeCredentials.refreshToken;
 
       const connected = rest.status === 'connected' && rest.is_connected !== false;
 
@@ -292,7 +294,7 @@ export const connectWhatsApp = async (req, res) => {
   }
 };
 
-// 4. Disconnect integration (Soft-disconnect + full token wipe)
+// 4. Disconnect integration (Hard delete strictly scoped to org_id + platform)
 export const disconnectIntegration = async (req, res) => {
   try {
     const platform = String(req.params.platform || '').trim().toLowerCase();
@@ -305,38 +307,17 @@ export const disconnectIntegration = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid platform specified.' });
     }
 
-    const { data: existing, error: fetchErr } = await supabase
+    const { error } = await supabase
       .from('integrations')
-      .select('id, credentials')
+      .delete()
       .eq('org_id', orgId)
-      .eq('platform', platform)
-      .maybeSingle();
+      .eq('platform', platform);
 
-    if (fetchErr) throw fetchErr;
-
-    if (existing) {
-      const cleaned = existing.credentials ? { ...existing.credentials } : {};
-      delete cleaned.apiKey;
-      delete cleaned.access_token;
-      delete cleaned.accessToken;
-
-      const { error } = await supabase
-        .from('integrations')
-        .update({
-          status: 'disconnected',
-          is_connected: false,
-          access_token: null,
-          credentials: cleaned,
-          updated_at: new Date()
-        })
-        .eq('id', existing.id);
-
-      if (error) throw error;
-    }
+    if (error) throw error;
 
     return res.status(200).json({
       success: true,
-      message: `${platform} integration disconnected successfully.`
+      message: `${platform} integration disconnected and removed successfully.`
     });
   } catch (error) {
     console.error('[DISCONNECT INTEGRATION ERROR]:', error.message);

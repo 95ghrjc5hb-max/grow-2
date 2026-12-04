@@ -307,7 +307,7 @@ export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) 
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4">
           <div className="flex items-center gap-2">
-            <span className="text-teal-400">✨</span>
+            <span className="text-teal-400"></span>
             <h2 className="text-lg font-semibold">AI Bot Configuration</h2>
           </div>
           <button
@@ -565,7 +565,7 @@ export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) 
             {/* Live AI Schema Preview */}
             <div className="mt-3 rounded-md bg-slate-900 p-3 border border-slate-800/80 text-xs font-mono space-y-1">
               <div className="text-teal-400 font-semibold mb-1 flex items-center gap-1">
-                ⚡ AI CHECKOUT SCHEMA PREVIEW:
+                 AI CHECKOUT SCHEMA PREVIEW:
               </div>
               {selectedFields.map((f) => (
                 <div key={f.id} className="text-slate-300">

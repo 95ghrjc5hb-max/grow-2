@@ -16,7 +16,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import AuthLayout from "@/components/AuthLayout";
-import GoogleIcon from "@/components/GoogleIcon";
+import GoogleAuthButton from "@/components/GoogleAuthButton";
 import { toast } from "@/components/ui/use-toast";
 import { supabase } from "../supabaseClient";
 
@@ -178,24 +178,14 @@ export default function Register() {
     }
   };
 
-  // Universal Social Login Handler
+  // Social Login Handler (Apple / Facebook)
   const handleOAuthLogin = async (provider) => {
     try {
-      const options = {
-        redirectTo: `${window.location.origin}/dashboard`,
-      };
-
-      // Force Google to show account selector prompt
-      if (provider === 'google') {
-        options.queryParams = {
-          access_type: 'offline',
-          prompt: 'select_account',
-        };
-      }
-
       const { error } = await supabase.auth.signInWithOAuth({
         provider,
-        options,
+        options: {
+          redirectTo: `${window.location.origin}/dashboard`,
+        },
       });
 
       if (error) throw error;
@@ -208,7 +198,6 @@ export default function Register() {
       });
     }
   };
-
 
   // Futuristic Password Strength Indicator
   const getStrengthColor = () => {
@@ -322,16 +311,13 @@ export default function Register() {
       }
     >
             <div className="flex flex-col gap-3 mb-6">
-          {/* Google Button */}
-          <Button
-            variant="outline"
-            type="button"
-            className="w-full h-11 text-sm font-medium bg-slate-900/40 border-slate-800 hover:bg-slate-800 transition-colors"
-            onClick={() => handleOAuthLogin('google')}
-          >
-            <GoogleIcon className="w-5 h-5 mr-2" />
-            Continue with Google
-          </Button>
+         {/* Google Button */}
+          <GoogleAuthButton
+            text="continue_with"
+            context="signup"
+            className="h-11"
+            onSuccess={() => navigate("/dashboard", { replace: true })}
+          />
 
           {/* Apple Button */}
           <Button
