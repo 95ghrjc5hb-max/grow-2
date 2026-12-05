@@ -9,24 +9,57 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 export default function ProductModal({ open, onOpenChange, editingProduct, form, setForm, onSave }) {
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
 
   const handleImageUpload = async (e) => {
-    const files = Array.from(e.target.files);
+    const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
+
     setIsUploading(true);
-    const uploadedUrls = [];
-    
-    for (const file of files) {
-      const fileName = `${Date.now()}-${file.name.replace(/\s+/g, '_')}`;
-      const { error } = await supabase.storage.from('product-images').upload(fileName, file);
-      if (!error) {
-        const { data } = supabase.storage.from('product-images').getPublicUrl(fileName);
-        uploadedUrls.push(data.publicUrl);
-      }
+    setUploadError("");
+
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) {
+      setUploadError("Session expired. Please log in again.");
+      setIsUploading(false);
+      return;
     }
-    
-    const currentUrls = form.image_url ? form.image_url.split(',').filter(Boolean) : [];
-    setForm({ ...form, image_url: [...currentUrls, ...uploadedUrls].join(',') });
+
+    const uploadedUrls = [];
+
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) {
+        setUploadError(`Skipped "${file.name}": only image files are allowed.`);
+        continue;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        setUploadError(`Skipped "${file.name}": max file size is 5MB.`);
+        continue;
+      }
+
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const filePath = `${user.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`;
+
+      const { error } = await supabase.storage
+        .from("product-images")
+        .upload(filePath, file, { contentType: file.type, upsert: false });
+
+      if (error) {
+        console.error("Image upload failed:", error);
+        setUploadError(`Failed to upload "${file.name}".`);
+        continue;
+      }
+
+      const { data } = supabase.storage.from("product-images").getPublicUrl(filePath);
+      uploadedUrls.push(data.publicUrl);
+    }
+
+    if (uploadedUrls.length > 0) {
+      const currentUrls = form.image_url ? form.image_url.split(",").filter(Boolean) : [];
+      setForm({ ...form, image_url: [...currentUrls, ...uploadedUrls].join(",") });
+    }
+
+    e.target.value = "";
     setIsUploading(false);
   };
 
@@ -90,8 +123,9 @@ export default function ProductModal({ open, onOpenChange, editingProduct, form,
             className="bg-white/5 border-white/10 text-slate-300 file:bg-teal-600 file:text-white file:border-0 file:rounded file:px-3 file:py-1 file:mr-4 file:cursor-pointer cursor-pointer"
           />
           {isUploading && <p className="text-xs text-teal-400 mt-2 flex items-center gap-2"><Loader2 className="w-3 h-3 animate-spin" /> Uploading...</p>}
+          {uploadError && <p className="text-xs text-red-400 mt-2">{uploadError}</p>}
           {form.image_url && <p className="text-xs text-slate-400 mt-2 flex items-center gap-1"><ImagePlus className="w-3 h-3" /> {form.image_url.split(',').length} image(s) added.</p>}
-        </div>
+         </div>
 
         <div className="flex justify-end gap-3 pt-2">
           <Button variant="outline" onClick={() => onOpenChange(false)} className="border-white/10 text-slate-300">
