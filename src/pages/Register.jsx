@@ -88,13 +88,20 @@ export default function Register() {
     setLoading(true);
 
     try {
-      // Calling Supabase Auth Engine
+    // Calling Supabase Auth Engine
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
         password: password,
       });
 
       if (error) throw error;
+
+      // Supabase returns empty identities without throwing an error if email already exists
+      if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        setError("An account with this email already exists. Please log in instead.");
+        setLoading(false);
+        return;
+      }
 
       toast({
         title: "Verification Code Dispatched",
