@@ -535,7 +535,7 @@ export const inboundWorker = new Worker(
       });
     }
 
-    // Persist Progressive Draft Cart (merges with existing draft_order so no detail is lost across long chats)
+  // Persist Progressive Draft Cart with Multi-Product items (each item carries its own quantity)
     if (aiResponse && !aiResponse.orderData && aiResponse.draftOrder && typeof aiResponse.draftOrder === 'object') {
       try {
         const prev =
@@ -552,22 +552,77 @@ export const inboundWorker = new Worker(
           return pVal || null;
         };
 
-        const nextTitle = pickValid(next.product_title, null);
-        const productTitle = nextTitle || prev.product_title || null;
-        const productChanged = Boolean(nextTitle && prev.product_title && nextTitle !== prev.product_title);
+        const parseItemQty = (val, fallback = 1) => {
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            const n = Math.floor(val);
+            return n > 0 ? n : fallback;
+          }
+          const m = String(val ?? '').match(/\d+/);
+          if (!m) return fallback;
+          const n = parseInt(m[0], 10);
+          return Number.isFinite(n) && n > 0 ? n : fallback;
+        };
 
-        const nextImage =
-          typeof next.product_image === 'string' && next.product_image.trim().startsWith('http')
-            ? next.product_image.trim()
-            : null;
-        const productImage = nextImage || (productChanged ? null : prev.product_image || null);
+        const parseItemPrice = (val) => {
+          if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+          const n = parseFloat(String(val ?? '').replace(/[^0-9.]/g, ''));
+          return Number.isFinite(n) && n >= 0 ? n : 0;
+        };
 
-        const rawQty = next.product_quantity;
-        const parsedQty =
-          typeof rawQty === 'number' && Number.isFinite(rawQty) && Math.floor(rawQty) > 0
-            ? Math.floor(rawQty)
-            : null;
-        const productQuantity = parsedQty || prev.product_quantity || null;
+        // Normalize previous items (supports legacy single-item draft_order seamlessly)
+        const prevItems =
+          Array.isArray(prev.items) && prev.items.length > 0
+            ? prev.items
+            : (pickValid(prev.product_title, null)
+                ? [{
+                    product_title: pickValid(prev.product_title, null),
+                    product_image: prev.product_image || null,
+                    unit_price: 0,
+                    quantity: parseItemQty(prev.product_quantity, 1),
+                  }]
+                : []);
+
+        const prevByTitle = new Map(
+          prevItems
+            .filter((it) => it?.product_title)
+            .map((it) => [String(it.product_title).toLowerCase().trim(), it])
+        );
+
+        let mergedItems = prevItems;
+
+        if (Array.isArray(next.items) && next.items.length > 0) {
+          const cleanedNextItems = next.items
+            .map((it) => {
+              const title = pickValid(it?.product_title || it?.name || it?.title, null);
+              if (!title) return null;
+              const prevSame = prevByTitle.get(title.toLowerCase());
+              const img =
+                typeof it?.product_image === 'string' && it.product_image.trim().startsWith('http')
+                  ? it.product_image.trim()
+                  : (prevSame?.product_image || null);
+              const unitPrice = parseItemPrice(it?.unit_price ?? it?.price) || parseItemPrice(prevSame?.unit_price);
+              const qty = parseItemQty(it?.quantity ?? it?.product_quantity, 1);
+              return { product_title: title, product_image: img, unit_price: unitPrice, quantity: qty };
+            })
+            .filter(Boolean);
+
+          if (cleanedNextItems.length > 0) {
+            mergedItems = cleanedNextItems;
+          }
+        } else {
+          // Backwards-compatible fallback if AI returns legacy single product_title
+          const nextTitle = pickValid(next.product_title, null);
+          if (nextTitle) {
+            const prevSame = prevByTitle.get(nextTitle.toLowerCase());
+            const img =
+              typeof next.product_image === 'string' && next.product_image.trim().startsWith('http')
+                ? next.product_image.trim()
+                : (prevSame?.product_image || null);
+            // If product changed, never inherit previous product's quantity (defaults cleanly to 1)
+            const qty = parseItemQty(next.product_quantity, prevSame ? parseItemQty(prevSame.quantity, 1) : 1);
+            mergedItems = [{ product_title: nextTitle, product_image: img, unit_price: parseItemPrice(prevSame?.unit_price), quantity: qty }];
+          }
+        }
 
         const mergedCustom = { ...(prev.custom_details || {}) };
         if (next.custom_details && typeof next.custom_details === 'object' && !Array.isArray(next.custom_details)) {
@@ -582,9 +637,7 @@ export const inboundWorker = new Worker(
         }
 
         const mergedDraft = {
-          product_title: productTitle,
-          product_image: productImage,
-          product_quantity: productQuantity,
+          items: mergedItems,
           customer_name: pickValid(next.customer_name, prev.customer_name),
           phone_number: pickValid(next.phone_number, prev.phone_number),
           delivery_address: pickValid(next.delivery_address, prev.delivery_address),
@@ -593,7 +646,7 @@ export const inboundWorker = new Worker(
         };
 
         const hasMeaningfulDraft = Boolean(
-          mergedDraft.product_title ||
+          mergedDraft.items.length > 0 ||
           mergedDraft.customer_name ||
           mergedDraft.phone_number ||
           mergedDraft.delivery_address ||
@@ -637,6 +690,40 @@ export const inboundWorker = new Worker(
         .replace(/https?:\/\/[^\s]+supabase\.co\/storage\S+/gi, '')
         .replace(/\n\s*\n\s*\n/g, '\n\n')
         .trim();
+    }
+
+   // 8.5 Pre-Reply Order Validation Gate: if AI tries to confirm an order with NO product, block BEFORE sending reply
+    if (aiResponse && typeof aiResponse === 'object' && aiResponse.orderData) {
+      const od = aiResponse.orderData;
+      const sd =
+        conv.draft_order && typeof conv.draft_order === 'object' && !Array.isArray(conv.draft_order)
+          ? conv.draft_order
+          : {};
+      const isValidTitle = (v) => {
+        if (typeof v !== 'string') return false;
+        const s = v.trim();
+        return Boolean(s && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined');
+      };
+
+      const hasValidOrderProduct = Boolean(
+        (Array.isArray(od.items) && od.items.some((it) => isValidTitle(it?.product_title || it?.name || it?.title))) ||
+        isValidTitle(od.product_title) ||
+        isValidTitle(od.product_name) ||
+        isValidTitle(od.products) ||
+        (Array.isArray(sd.items) && sd.items.some((it) => isValidTitle(it?.product_title || it?.name || it?.title))) ||
+        isValidTitle(sd.product_title)
+      );
+
+      if (!hasValidOrderProduct) {
+        console.warn(
+          `[ORDER BLOCKED] Missing product in orderData and draft_order for conversation ${conv.id}. Asking customer to clarify.`
+        );
+        aiResponse.orderData = null;
+        const isBangla = botLanguage === 'bn' || /[\u0980-\u09FF]/.test(finalMessageText || '');
+        replyText = isBangla
+          ? 'দুঃখিত, কোন প্রোডাক্টটি অর্ডার করতে চাচ্ছেন সেটি নিশ্চিত হতে পারিনি। দয়া করে প্রোডাক্টটির নাম অথবা ছবি পাঠাবেন?'
+          : "I couldn't confirm which exact product you'd like to order. Could you please share the product name or a photo so I can finalize your order?";
+      }
     }
 
     // 9. Enqueue Outbound Text Reply
@@ -759,7 +846,7 @@ export const inboundWorker = new Worker(
       }
     }
 
-  // 11. Dynamic Order Creation (Draft-backed, NEVER falls back to products[0])
+  // 11. Dynamic Order Creation (Multi-Product Cart + Draft-backed, NEVER falls back to products[0])
     if (aiResponse && aiResponse.orderData) {
       const orderData = aiResponse.orderData;
       const savedDraft =
@@ -795,17 +882,114 @@ export const inboundWorker = new Worker(
         return str;
       };
 
-      const finalProducts =
-        cleanRawValue(orderData.product_title) ||
-        cleanRawValue(orderData.product_name) ||
-        cleanRawValue(orderData.products) ||
-        cleanRawValue(savedDraft.product_title);
+      // Exact match first, unique partial match only (never guesses among multiple matches)
+      const resolveProdFromCatalog = (titleStr) => {
+        if (!titleStr || !Array.isArray(products) || products.length === 0) return null;
+        const targetLower = String(titleStr).toLowerCase().trim();
+        const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
+        if (!baseLower) return null;
 
-      // STRICT SAFETY: Block order creation if no product was genuinely identified
-      if (!finalProducts) {
-        console.warn(
-          `[ORDER BLOCKED] Missing product_title in orderData and draft_order for conversation ${conv.id}. Skipping order insert.`
-        );
+        const exact = products.find((p) => {
+          const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+          return pName && (pName === targetLower || pName === baseLower);
+        });
+        if (exact) return exact;
+
+        if (baseLower.length >= 2) {
+          const partials = products.filter((p) => {
+            const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+            return pName && (targetLower.includes(pName) || pName.includes(baseLower));
+          });
+          if (partials.length === 1) return partials[0];
+        }
+        return null;
+      };
+
+      const extractFirstImg = (prod) => {
+        if (!prod) return null;
+        const rawImg = prod.image_url || prod.images;
+        let candidateImg = null;
+        if (typeof rawImg === 'string') {
+          candidateImg = rawImg.split(',')[0].trim();
+        } else if (Array.isArray(rawImg) && rawImg.length > 0) {
+          candidateImg = typeof rawImg[0] === 'string' ? rawImg[0] : rawImg[0]?.url || rawImg[0]?.src || null;
+        }
+        return typeof candidateImg === 'string' && candidateImg.startsWith('http') ? candidateImg : null;
+      };
+
+      // Build normalized multi-product items list (orderData.items -> savedDraft.items -> single title)
+      const rawItemsSource =
+        Array.isArray(orderData.items) && orderData.items.length > 0
+          ? orderData.items
+          : (Array.isArray(savedDraft.items) && savedDraft.items.length > 0 ? savedDraft.items : []);
+
+      let normalizedItems = rawItemsSource
+        .map((it) => {
+          const title = cleanRawValue(it?.product_title || it?.name || it?.title);
+          if (!title) return null;
+          const qty = parsePositiveInt(it?.quantity ?? it?.product_quantity, 1);
+          const catalogProd = resolveProdFromCatalog(title);
+          let unitPrice = parseMoney(it?.unit_price ?? it?.price, 0);
+          if (unitPrice <= 0 && catalogProd && catalogProd.price !== undefined && catalogProd.price !== null) {
+            unitPrice = parseMoney(catalogProd.price, 0);
+          }
+          const lineTotal = unitPrice > 0 ? unitPrice * qty : parseMoney(it?.line_total, 0);
+          const img =
+            typeof it?.product_image === 'string' && it.product_image.trim().startsWith('http')
+              ? it.product_image.trim()
+              : extractFirstImg(catalogProd);
+          return {
+            product_title: title,
+            product_image: img || null,
+            unit_price: unitPrice,
+            quantity: qty,
+            line_total: lineTotal,
+          };
+        })
+        .filter(Boolean);
+
+      if (normalizedItems.length === 0) {
+        const singleTitle =
+          cleanRawValue(orderData.product_title) ||
+          cleanRawValue(orderData.product_name) ||
+          cleanRawValue(orderData.products) ||
+          cleanRawValue(savedDraft.product_title);
+
+        if (singleTitle) {
+          const qty = parsePositiveInt(
+            orderData.product_quantity ?? orderData.quantity ?? savedDraft.product_quantity,
+            1
+          );
+          const catalogProd = resolveProdFromCatalog(singleTitle);
+          const aiSub = parseMoney(orderData.subtotal, 0);
+          let unitPrice = catalogProd?.price !== undefined && catalogProd?.price !== null
+            ? parseMoney(catalogProd.price, 0)
+            : (aiSub > 0 ? aiSub / qty : 0);
+          if (unitPrice <= 0 && aiSub > 0) unitPrice = aiSub / qty;
+          const lineTotal = unitPrice > 0 ? unitPrice * qty : aiSub;
+          const img =
+            (typeof orderData.product_image === 'string' && orderData.product_image.trim().startsWith('http')
+              ? orderData.product_image.trim()
+              : null) ||
+            (typeof savedDraft.product_image === 'string' && savedDraft.product_image.trim().startsWith('http')
+              ? savedDraft.product_image.trim()
+              : null) ||
+            extractFirstImg(catalogProd);
+
+          normalizedItems = [
+            {
+              product_title: singleTitle,
+              product_image: img || null,
+              unit_price: unitPrice,
+              quantity: qty,
+              line_total: lineTotal,
+            },
+          ];
+        }
+      }
+
+      if (normalizedItems.length === 0) {
+        console.warn(`[ORDER BLOCKED] Empty normalizedItems for conversation ${conv.id}. Skipping order insert.`);
       } else {
         // Per-tenant atomic sequential Order ID (ORD-1, ORD-2, ...)
         let generatedOrderId = null;
@@ -848,15 +1032,17 @@ export const inboundWorker = new Worker(
           cleanRawValue(savedDraft.delivery_address) ||
           null;
 
-        const quantity = parsePositiveInt(
-          orderData.product_quantity ?? orderData.quantity ?? savedDraft.product_quantity,
-          1
-        );
+        const finalProducts =
+          normalizedItems.length === 1
+            ? normalizedItems[0].product_title
+            : normalizedItems.map((it) => `${it.quantity}x ${it.product_title}`).join(', ');
+        const quantity = normalizedItems.reduce((sum, it) => sum + it.quantity, 0);
         const deliveryCharge = parseMoney(orderData.delivery_fee ?? orderData.delivery_charge, 0);
-        const subtotal = parseMoney(orderData.subtotal, 0);
-        let finalTotal = parseMoney(orderData.totalPrice ?? orderData.total_amount, 0);
-        if (finalTotal === 0 && (subtotal > 0 || deliveryCharge > 0)) {
-          finalTotal = subtotal + deliveryCharge;
+        const computedSubtotal = normalizedItems.reduce((sum, it) => sum + (it.line_total || 0), 0);
+        const subtotal = computedSubtotal > 0 ? computedSubtotal : parseMoney(orderData.subtotal, 0);
+        let finalTotal = subtotal > 0 ? subtotal + deliveryCharge : parseMoney(orderData.totalPrice ?? orderData.total_amount, 0);
+        if (finalTotal === 0 && deliveryCharge > 0) {
+          finalTotal = deliveryCharge;
         }
 
         const coreKeys = new Set([
@@ -864,7 +1050,7 @@ export const inboundWorker = new Worker(
           'phone_number', 'phone', 'customer_phone',
           'delivery_address', 'address', 'shipping_address',
           'product_quantity', 'quantity',
-          'product_title', 'product_name', 'products', 'orderedProducts',
+          'product_title', 'product_name', 'products', 'orderedProducts', 'items',
           'product_image', 'image_url',
           'subtotal', 'totalPrice', 'total_amount', 'amount',
           'delivery_fee', 'delivery_charge', 'delivery_zone', 'currency',
@@ -902,47 +1088,11 @@ export const inboundWorker = new Worker(
           }
         });
 
-        // Resolve product_image: AI output -> draft -> exact catalog match -> unique partial match only
-        let finalProductImage =
+        const finalProductImage =
+          normalizedItems.find((it) => it.product_image)?.product_image ||
           (typeof orderData.product_image === 'string' && orderData.product_image.trim().startsWith('http')
             ? orderData.product_image.trim()
-            : null) ||
-          (typeof savedDraft.product_image === 'string' && savedDraft.product_image.trim().startsWith('http')
-            ? savedDraft.product_image.trim()
             : null);
-
-        if (!finalProductImage && Array.isArray(products) && products.length > 0) {
-          const targetLower = String(finalProducts).toLowerCase().trim();
-          const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
-
-          let matchedProd = products.find((p) => {
-            const prodTitle = String(p?.name || p?.title || '').toLowerCase().trim();
-            return prodTitle && (prodTitle === targetLower || prodTitle === baseLower);
-          });
-
-          if (!matchedProd) {
-            const partialMatches = products.filter((p) => {
-              const prodTitle = String(p?.name || p?.title || '').toLowerCase().trim();
-              return prodTitle && (targetLower.includes(prodTitle) || prodTitle.includes(baseLower));
-            });
-            if (partialMatches.length === 1) {
-              matchedProd = partialMatches[0];
-            }
-          }
-
-          if (matchedProd) {
-            const rawImg = matchedProd.image_url || matchedProd.images;
-            let candidateImg = null;
-            if (typeof rawImg === 'string') {
-              candidateImg = rawImg.split(',')[0].trim();
-            } else if (Array.isArray(rawImg) && rawImg.length > 0) {
-              candidateImg = typeof rawImg[0] === 'string' ? rawImg[0] : rawImg[0]?.url || rawImg[0]?.src || null;
-            }
-            if (typeof candidateImg === 'string' && candidateImg.startsWith('http')) {
-              finalProductImage = candidateImg;
-            }
-          }
-        }
 
         const { error: orderInsertErr } = await supabase.from('orders').insert([
           {
@@ -952,6 +1102,7 @@ export const inboundWorker = new Worker(
             customer_phone: finalPhone,
             address: finalAddress,
             products: finalProducts,
+            items: normalizedItems,
             product_image: finalProductImage,
             quantity,
             delivery_charge: deliveryCharge,
@@ -975,6 +1126,9 @@ export const inboundWorker = new Worker(
           try {
             await syncOrderToShopify(orgId, {
               ...orderData,
+              product_title: finalProducts,
+              product_quantity: quantity,
+              items: normalizedItems,
               order_id: generatedOrderId,
               delivery_charge: deliveryCharge,
               totalPrice: finalTotal,

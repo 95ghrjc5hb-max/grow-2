@@ -180,33 +180,45 @@ export const handleCustomerMessage = async ({
       }
     }
 
-    // Anchor draft product in matchedProducts so address / "Confirm" messages never lose product price
-    const draftProductTitle =
-      draftOrder && typeof draftOrder === 'object' && typeof draftOrder.product_title === 'string'
-        ? draftOrder.product_title.trim()
-        : '';
-
-    if (draftProductTitle && Array.isArray(storeProducts) && storeProducts.length > 0) {
-      const targetLower = draftProductTitle.toLowerCase();
-      const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
-
-      let anchoredProd = storeProducts.find((p) => {
-        const pName = String(p?.name || p?.title || '').toLowerCase().trim();
-        return pName && (pName === targetLower || pName === baseLower);
-      });
-
-      if (!anchoredProd) {
-        const partialMatches = storeProducts.filter((p) => {
-          const pName = String(p?.name || p?.title || '').toLowerCase().trim();
-          return pName && (targetLower.includes(pName) || pName.includes(baseLower));
-        });
-        if (partialMatches.length === 1) {
-          anchoredProd = partialMatches[0];
+    // Anchor all draft cart items in matchedProducts so address / "Confirm" messages never lose prices
+    const draftTitlesToAnchor = [];
+    if (draftOrder && typeof draftOrder === 'object' && !Array.isArray(draftOrder)) {
+      if (Array.isArray(draftOrder.items)) {
+        for (const it of draftOrder.items) {
+          if (typeof it?.product_title === 'string' && it.product_title.trim()) {
+            draftTitlesToAnchor.push(it.product_title.trim());
+          }
         }
       }
+      if (draftTitlesToAnchor.length === 0 && typeof draftOrder.product_title === 'string' && draftOrder.product_title.trim()) {
+        draftTitlesToAnchor.push(draftOrder.product_title.trim());
+      }
+    }
 
-      if (anchoredProd && !matchedProducts.some((p) => p.id && p.id === anchoredProd.id)) {
-        matchedProducts.push(anchoredProd);
+    if (draftTitlesToAnchor.length > 0 && Array.isArray(storeProducts) && storeProducts.length > 0) {
+      for (const rawTitle of draftTitlesToAnchor) {
+        const targetLower = rawTitle.toLowerCase();
+        const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
+        if (!baseLower) continue;
+
+        let anchoredProd = storeProducts.find((p) => {
+          const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+          return pName && (pName === targetLower || pName === baseLower);
+        });
+
+        if (!anchoredProd && baseLower.length >= 2) {
+          const partialMatches = storeProducts.filter((p) => {
+            const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+            return pName && (targetLower.includes(pName) || pName.includes(baseLower));
+          });
+          if (partialMatches.length === 1) {
+            anchoredProd = partialMatches[0];
+          }
+        }
+
+        if (anchoredProd && !matchedProducts.some((p) => p.id && p.id === anchoredProd.id)) {
+          matchedProducts.push(anchoredProd);
+        }
       }
     }
 
@@ -364,11 +376,12 @@ ${optionalFieldsList}
    - RULE D (Blurry Photo OR 2-3 Similar Matches): If the customer's photo is BLURRY/UNCLEAR OR 2 to 3 products in [MATCHED STORE INVENTORY] look visually similar to the customer's photo, DO NOT pick just one. Put those 2 to 3 candidate products' exact Image URLs from [MATCHED STORE INVENTORY] into "image_urls": ["url1", "url2", ...], set "image_url": null, and politely ask "Which one of these are you looking for?" (in the customer's language).
    - ABSOLUTE PRICING INTEGRITY: State ONLY the exact numerical price specified in [MATCHED STORE INVENTORY]. NEVER guess or change prices.
 
-3. MULTI-ITEM & NUMERIC QUANTITY HANDLING:
-   - Handle single items, multiple quantities, or multiple different products seamlessly.
-   - NUMERIC QUANTITY RULE: Always extract "product_quantity" as a clean positive integer (e.g., if the customer writes "10ti" or "2 pcs", extract 10 or 2). Default to 1 if quantity is not specified and not required.
-   - Formula: Subtotal = Sum(Product Unit Price * Numeric Quantity).
-   - If the customer shows buying intent, acknowledge what information is already received and politely ask ONLY for the remaining missing REQUIRED field(s) in ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}.
+3. MULTI-PRODUCT CART & NUMERIC QUANTITY HANDLING:
+   - Seamlessly support 1 or multiple DIFFERENT products in the same cart using the "items" array in BOTH "draftOrder" and "orderData".
+   - ADDING / UPDATING / REPLACING ITEMS: If the customer adds another product (e.g., "1 gray hoodie and 2 watches"), include ALL selected products in "items". If they switch/replace a product, replace that entry with the new product and its own fresh quantity (NEVER carry over the old product's quantity to a newly chosen product).
+   - NUMERIC QUANTITY RULE: Always extract each item's "quantity" as a clean positive integer (e.g., "2 pcs" or "২টা" -> 2; default 1 if unspecified). Set "product_quantity" to the total sum of quantities across all items.
+   - Formula: Each item's line_total = unit_price * quantity; Subtotal = Sum(line_total across all items).
+   - If the customer shows buying intent, acknowledge what is already in [CURRENT DRAFT CART / SAVED CHECKOUT PROGRESS] and politely ask ONLY for the remaining missing REQUIRED field(s) in ${isAutoLang ? "the customer's language" : `${selectedLang.name} (${selectedLang.native})`}.
 
 4. DYNAMIC SHIPPING & TOTAL CALCULATION:
    - Match the customer's delivery address/city against "Available Delivery Zones".
@@ -401,9 +414,9 @@ Respond ONLY with valid JSON in this exact schema:
   "image_url": "Return ONE exact Image URL from [MATCHED STORE INVENTORY] ONLY for a single exact product match (Rule B) or when the customer explicitly asks to see one specific product's photo. Set to null if using image_urls, asking for a photo (Rule A), out of stock (Rule C), or greetings.",
   "image_urls": ["Use ONLY for Rule D (blurry photo or 2-3 similar matching products). Put 2-3 exact Image URLs from [MATCHED STORE INVENTORY] here and set image_url to null. Otherwise return an empty array []."],
   "draftOrder": {
-    "product_title": "Exact catalog product name from MATCHED STORE INVENTORY (with size/variant if given), or null",
-    "product_image": "Exact Image URL from MATCHED STORE INVENTORY, or null",
-    "product_quantity": 1,
+    "items": [
+      { "product_title": "Exact catalog product name from MATCHED STORE INVENTORY (with size/variant if given)", "product_image": "Exact Image URL or null", "unit_price": 0, "quantity": 1 }
+    ],
     "customer_name": "Saved customer name or null",
     "phone_number": "Saved phone number or null",
     "delivery_address": "Saved delivery address or null",
@@ -414,10 +427,13 @@ Respond ONLY with valid JSON in this exact schema:
   "handover": false
 }
 
-When the customer explicitly CONFIRMS the order, output "orderData" with exact calculated values (NO hardcoded numbers; NEVER translate JSON keys):
+When the customer explicitly CONFIRMS the order, set "draftOrder": null and output "orderData" with exact calculated values (NO hardcoded numbers; NEVER translate JSON keys):
 "orderData": {
-    ${coreSchemaBlock}"product_title": "Exact catalog product name from MATCHED STORE INVENTORY with size/variant if applicable (e.g. Shirt (XXL))",
-    "product_image": "Exact Image URL from MATCHED STORE INVENTORY for the ordered product, or null",
+    ${coreSchemaBlock}"items": [
+      { "product_title": "Exact catalog product name from MATCHED STORE INVENTORY (with size/variant if given)", "product_image": "Exact Image URL or null", "unit_price": 0, "quantity": 1, "line_total": 0 }
+    ],
+    "product_title": "Readable summary of all items (e.g. 1x Gray Hoodie, 2x Watch)",
+    "product_image": "Exact Image URL of the primary ordered product, or null",
     "product_quantity": 1,
     "subtotal": 0,
     "delivery_zone": "Matched delivery zone name or null",
