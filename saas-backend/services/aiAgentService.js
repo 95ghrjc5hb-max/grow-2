@@ -98,6 +98,7 @@ export const handleCustomerMessage = async ({
   storeProducts = [],
   conversationHistory = [],
   imageUrl = null,
+  draftOrder = {},
 }) => {
   try {
     if (!orgId) throw new Error('Tenant orgId is required for security isolation.');
@@ -176,6 +177,36 @@ export const handleCustomerMessage = async ({
         });
       } catch (e) {
         console.error('[aiAgentService] Enterprise RAG search error:', e.message);
+      }
+    }
+
+    // Anchor draft product in matchedProducts so address / "Confirm" messages never lose product price
+    const draftProductTitle =
+      draftOrder && typeof draftOrder === 'object' && typeof draftOrder.product_title === 'string'
+        ? draftOrder.product_title.trim()
+        : '';
+
+    if (draftProductTitle && Array.isArray(storeProducts) && storeProducts.length > 0) {
+      const targetLower = draftProductTitle.toLowerCase();
+      const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+      let anchoredProd = storeProducts.find((p) => {
+        const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+        return pName && (pName === targetLower || pName === baseLower);
+      });
+
+      if (!anchoredProd) {
+        const partialMatches = storeProducts.filter((p) => {
+          const pName = String(p?.name || p?.title || '').toLowerCase().trim();
+          return pName && (targetLower.includes(pName) || pName.includes(baseLower));
+        });
+        if (partialMatches.length === 1) {
+          anchoredProd = partialMatches[0];
+        }
+      }
+
+      if (anchoredProd && !matchedProducts.some((p) => p.id && p.id === anchoredProd.id)) {
+        matchedProducts.push(anchoredProd);
       }
     }
 
@@ -283,6 +314,16 @@ export const handleCustomerMessage = async ({
         ? `${coreFieldSchemaLines.join(',\n    ')},\n    `
         : '';
 
+   const hasDraftData =
+      draftOrder &&
+      typeof draftOrder === 'object' &&
+      !Array.isArray(draftOrder) &&
+      Object.keys(draftOrder).length > 0;
+
+    const draftOrderContext = hasDraftData
+      ? JSON.stringify(draftOrder)
+      : 'Empty (no product or checkout details saved yet).';
+
     const fullSystemPrompt = `${activeLanguageRule}
 
 Store Personality & Role:
@@ -291,6 +332,8 @@ ${customSystemPrompt}
 MATCHED STORE INVENTORY:
 ${inventoryContext}
 ${imageScanNote}
+[CURRENT DRAFT CART / SAVED CHECKOUT PROGRESS]
+${draftOrderContext}
 
 [STORE CURRENCY & SHIPPING RULES]
 Store Currency: ${currency}
@@ -305,10 +348,11 @@ OPTIONAL Fields (Record if provided; NEVER block order confirmation if skipped):
 ${optionalFieldsList}
 
 [GLOBAL SALES & CONVERSATIONAL INTELLIGENCE]
-1. DYNAMIC CHECKOUT GAP-FILLING, REQUIRED/OPTIONAL & NEUTRAL CAPTURE:
-   - Cross-reference the entire conversation history against the REQUIRED and OPTIONAL field lists above.
-   - NEVER ask the customer to repeat information they have already provided in previous messages.
-   - Only REQUIRED fields block order confirmation. For OPTIONAL fields, you may politely mention them once as optional, or skip them if the customer does not provide them.
+1. DYNAMIC CHECKOUT GAP-FILLING, PROGRESSIVE DRAFT CART & NEUTRAL CAPTURE:
+   - Cross-reference BOTH [CURRENT DRAFT CART / SAVED CHECKOUT PROGRESS] and the conversation history against the REQUIRED and OPTIONAL field lists above.
+   - PROGRESSIVE DRAFT CART (ZERO MEMORY LOSS): Whenever the customer selects a product or shares/updates quantity, size/variant, name, phone, delivery address, or any custom field, output the updated "draftOrder" JSON preserving all previously saved fields. Set "draftOrder": null ONLY for simple greetings (when no checkout data exists) OR once the final order is confirmed.
+   - NEVER ask the customer to repeat information already present in [CURRENT DRAFT CART / SAVED CHECKOUT PROGRESS] or previous messages.
+ - Only REQUIRED fields block order confirmation. For OPTIONAL fields, you may politely mention them once as optional, or skip them if the customer does not provide them.
    - BOT CONFIG IS MASTER: STRICTLY DO NOT ask the customer for any field (such as Phone Number, Delivery Address, or Customer Name) that is NOT listed under REQUIRED or OPTIONAL fields above.
    - NO VALIDATION ON CUSTOM FIELDS: For every custom/extra field, accept and save the EXACT raw text the customer types verbatim (even if it looks unusual, informal, or like a joke). NEVER reject, lecture, or ask the customer to re-enter a custom field value.
    - CLEAN CUSTOMER MESSAGES: NEVER expose internal system metadata such as "(custom field)", "(key: ...)", or raw stock codes like "in_stock" / "out_of_stock" in your customer-facing reply.
@@ -356,6 +400,16 @@ Respond ONLY with valid JSON in this exact schema:
   "reply": "Conversational reply strictly in ${isAutoLang ? "the customer's exact language, script, dialect, and tone" : `${selectedLang.name} (${selectedLang.native})`} (* bullets). Answer product questions accurately, handle order checkout details smoothly, and summarize orders. STRICT RULE: NEVER write or output raw image URLs/links inside this reply text under any circumstances.",
   "image_url": "Return ONE exact Image URL from [MATCHED STORE INVENTORY] ONLY for a single exact product match (Rule B) or when the customer explicitly asks to see one specific product's photo. Set to null if using image_urls, asking for a photo (Rule A), out of stock (Rule C), or greetings.",
   "image_urls": ["Use ONLY for Rule D (blurry photo or 2-3 similar matching products). Put 2-3 exact Image URLs from [MATCHED STORE INVENTORY] here and set image_url to null. Otherwise return an empty array []."],
+  "draftOrder": {
+    "product_title": "Exact catalog product name from MATCHED STORE INVENTORY (with size/variant if given), or null",
+    "product_image": "Exact Image URL from MATCHED STORE INVENTORY, or null",
+    "product_quantity": 1,
+    "customer_name": "Saved customer name or null",
+    "phone_number": "Saved phone number or null",
+    "delivery_address": "Saved delivery address or null",
+    "delivery_zone": "Matched delivery zone or null",
+    "custom_details": {}
+  },
   "orderData": null,
   "handover": false
 }
@@ -421,6 +475,7 @@ When the customer explicitly CONFIRMS the order, output "orderData" with exact c
     if (parsedResponse?.orderData) {
       parsedResponse.image_url = null;
       parsedResponse.image_urls = [];
+      parsedResponse.draftOrder = null;
     }
 
     return parsedResponse;
@@ -429,6 +484,7 @@ When the customer explicitly CONFIRMS the order, output "orderData" with exact c
     return {
       reply: 'We are experiencing high traffic, connecting you to human support.',
       orderData: null,
+      draftOrder: null,
       image_url: null,
       image_urls: [],
       handover: true

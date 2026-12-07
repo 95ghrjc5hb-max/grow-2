@@ -3,6 +3,7 @@
 const FALLBACK_RESPONSE = Object.freeze({
   reply: "Thank you for reaching out. How can I assist you with our products today?",
   orderData: null,
+  draftOrder: null,
   image_url: null,
   image_urls: [],
   handover: false
@@ -42,10 +43,16 @@ export function safeParseAIResponse(rawContent) {
               .slice(0, 3)
           : [];
 
+        const cleanDraftOrder =
+          parsed.draftOrder && typeof parsed.draftOrder === 'object' && !Array.isArray(parsed.draftOrder)
+            ? parsed.draftOrder
+            : null;
+
         return {
           reply: aiReply.trim(),
           image_url: parsed.image_url && parsed.image_url !== 'null' ? parsed.image_url : null,
           image_urls: cleanImageUrls,
+          draftOrder: cleanDraftOrder,
           orderData: parsed.orderData || null,
           handover: parsed.handover === true
         };
@@ -69,6 +76,7 @@ export function safeParseAIResponse(rawContent) {
       return {
         reply: cleanText,
         orderData: null,
+        draftOrder: null,
         image_url: null,
         image_urls: [],
         handover: false

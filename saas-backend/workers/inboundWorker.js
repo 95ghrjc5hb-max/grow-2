@@ -520,13 +520,99 @@ export const inboundWorker = new Worker(
         handover: true,
       };
     } else {
+     const currentDraft =
+        conv.draft_order && typeof conv.draft_order === 'object' && !Array.isArray(conv.draft_order)
+          ? conv.draft_order
+          : {};
+
       aiResponse = await handleCustomerMessage({
         customerMessage: finalMessageText,
         orgId,
         storeProducts: products || [],
         conversationHistory,
         imageUrl: persistedImageUrl || imageUrl || null,
+        draftOrder: currentDraft,
       });
+    }
+
+    // Persist Progressive Draft Cart (merges with existing draft_order so no detail is lost across long chats)
+    if (aiResponse && !aiResponse.orderData && aiResponse.draftOrder && typeof aiResponse.draftOrder === 'object') {
+      try {
+        const prev =
+          conv.draft_order && typeof conv.draft_order === 'object' && !Array.isArray(conv.draft_order)
+            ? conv.draft_order
+            : {};
+        const next = aiResponse.draftOrder;
+
+        const pickValid = (nVal, pVal) => {
+          if (nVal !== null && nVal !== undefined) {
+            const s = String(nVal).trim();
+            if (s && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined') return s;
+          }
+          return pVal || null;
+        };
+
+        const nextTitle = pickValid(next.product_title, null);
+        const productTitle = nextTitle || prev.product_title || null;
+        const productChanged = Boolean(nextTitle && prev.product_title && nextTitle !== prev.product_title);
+
+        const nextImage =
+          typeof next.product_image === 'string' && next.product_image.trim().startsWith('http')
+            ? next.product_image.trim()
+            : null;
+        const productImage = nextImage || (productChanged ? null : prev.product_image || null);
+
+        const rawQty = next.product_quantity;
+        const parsedQty =
+          typeof rawQty === 'number' && Number.isFinite(rawQty) && Math.floor(rawQty) > 0
+            ? Math.floor(rawQty)
+            : null;
+        const productQuantity = parsedQty || prev.product_quantity || null;
+
+        const mergedCustom = { ...(prev.custom_details || {}) };
+        if (next.custom_details && typeof next.custom_details === 'object' && !Array.isArray(next.custom_details)) {
+          Object.entries(next.custom_details).forEach(([k, v]) => {
+            if (v !== null && v !== undefined) {
+              const s = String(v).trim();
+              if (s && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined') {
+                mergedCustom[k] = s;
+              }
+            }
+          });
+        }
+
+        const mergedDraft = {
+          product_title: productTitle,
+          product_image: productImage,
+          product_quantity: productQuantity,
+          customer_name: pickValid(next.customer_name, prev.customer_name),
+          phone_number: pickValid(next.phone_number, prev.phone_number),
+          delivery_address: pickValid(next.delivery_address, prev.delivery_address),
+          delivery_zone: pickValid(next.delivery_zone, prev.delivery_zone),
+          custom_details: mergedCustom,
+        };
+
+        const hasMeaningfulDraft = Boolean(
+          mergedDraft.product_title ||
+          mergedDraft.customer_name ||
+          mergedDraft.phone_number ||
+          mergedDraft.delivery_address ||
+          Object.keys(mergedDraft.custom_details).length > 0
+        );
+
+        if (hasMeaningfulDraft) {
+          conv.draft_order = mergedDraft;
+          await supabase
+            .from('conversations')
+            .update({
+              draft_order: mergedDraft,
+              draft_updated_at: new Date().toISOString(),
+            })
+            .eq('id', conv.id);
+        }
+      } catch (draftErr) {
+        console.warn('[DRAFT CART SAVE WARN]:', draftErr.message);
+      }
     }
 
     const isHandover = Boolean(aiResponse && aiResponse.handover);
@@ -673,27 +759,13 @@ export const inboundWorker = new Worker(
       }
     }
 
-   // 11. Dynamic Order Creation
+  // 11. Dynamic Order Creation (Draft-backed, NEVER falls back to products[0])
     if (aiResponse && aiResponse.orderData) {
       const orderData = aiResponse.orderData;
-
-      // Per-tenant atomic sequential Order ID (ORD-1, ORD-2, ...)
-      let generatedOrderId = null;
-      try {
-        const { data: seqOrderId, error: seqErr } = await supabase.rpc('next_org_order_id', {
-          p_org_id: orgId,
-        });
-        if (!seqErr && seqOrderId) {
-          generatedOrderId = String(seqOrderId);
-        } else if (seqErr) {
-          console.error('[ORDER SEQ RPC ERROR]:', seqErr.message);
-        }
-      } catch (rpcErr) {
-        console.error('[ORDER SEQ RPC EXCEPTION]:', rpcErr.message);
-      }
-      if (!generatedOrderId) {
-        generatedOrderId = `ORD-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      }
+      const savedDraft =
+        conv.draft_order && typeof conv.draft_order === 'object' && !Array.isArray(conv.draft_order)
+          ? conv.draft_order
+          : {};
 
       const parsePositiveInt = (val, fallback = 1) => {
         if (typeof val === 'number' && Number.isFinite(val)) {
@@ -723,147 +795,201 @@ export const inboundWorker = new Worker(
         return str;
       };
 
-      const finalCustomerName =
-        cleanRawValue(orderData.customer_name) ||
-        cleanRawValue(orderData.customerName) ||
-        cleanRawValue(orderData.name) ||
-        cleanRawValue(orderData.fullName) ||
-        customerName ||
-        'Valued Customer';
-
-      const rawPhone =
-        cleanRawValue(orderData.phone_number) ||
-        cleanRawValue(orderData.phone) ||
-        cleanRawValue(orderData.customer_phone);
-      const finalPhone = rawPhone || (platform === 'whatsapp' ? senderId : null);
-
-      const finalAddress =
-        cleanRawValue(orderData.delivery_address) ||
-        cleanRawValue(orderData.address) ||
-        cleanRawValue(orderData.shipping_address) ||
-        null;
-
-      const quantity = parsePositiveInt(orderData.product_quantity ?? orderData.quantity, 1);
-      const deliveryCharge = parseMoney(orderData.delivery_fee ?? orderData.delivery_charge, 0);
-      const subtotal = parseMoney(orderData.subtotal, 0);
-      let finalTotal = parseMoney(orderData.totalPrice ?? orderData.total_amount, 0);
-      if (finalTotal === 0 && (subtotal > 0 || deliveryCharge > 0)) {
-        finalTotal = subtotal + deliveryCharge;
-      }
-
-      const coreKeys = new Set([
-        'customer_name', 'customerName', 'name', 'fullName',
-        'phone_number', 'phone', 'customer_phone',
-        'delivery_address', 'address', 'shipping_address',
-        'product_quantity', 'quantity',
-        'product_title', 'product_name', 'products', 'orderedProducts',
-        'product_image', 'image_url',
-        'subtotal', 'totalPrice', 'total_amount', 'amount',
-        'delivery_fee', 'delivery_charge', 'delivery_zone', 'currency',
-        'custom_details',
-      ]);
-
-      // Unpack custom_details cleanly (never double-nested) + fallback to any top-level custom keys
-      const dynamicCustomDetails = {};
-      if (
-        orderData.custom_details &&
-        typeof orderData.custom_details === 'object' &&
-        !Array.isArray(orderData.custom_details)
-      ) {
-        Object.entries(orderData.custom_details).forEach(([key, value]) => {
-          if (key === 'custom_details') return;
-          const cleaned = cleanRawValue(value);
-          if (cleaned !== null) {
-            dynamicCustomDetails[key] = cleaned;
-          }
-        });
-      }
-
-      Object.entries(orderData).forEach(([key, value]) => {
-        if (!coreKeys.has(key) && !(key in dynamicCustomDetails)) {
-          const cleaned = cleanRawValue(value);
-          if (cleaned !== null) {
-            dynamicCustomDetails[key] = cleaned;
-          }
-        }
-      });
-
-      let finalProducts =
+      const finalProducts =
         cleanRawValue(orderData.product_title) ||
         cleanRawValue(orderData.product_name) ||
-        cleanRawValue(orderData.products);
+        cleanRawValue(orderData.products) ||
+        cleanRawValue(savedDraft.product_title);
+
+      // STRICT SAFETY: Block order creation if no product was genuinely identified
       if (!finalProducts) {
-        const fallbackName =
-          Array.isArray(products) && products.length > 0
-            ? products[0].title || products[0].name
-            : 'Ordered Product';
-        finalProducts = `${fallbackName}`;
-      }
-
-      // Resolve product_image from AI output or fallback to store inventory match
-      let finalProductImage =
-        typeof orderData.product_image === 'string' && orderData.product_image.trim().startsWith('http')
-          ? orderData.product_image.trim()
-          : null;
-
-      if (!finalProductImage && Array.isArray(products) && products.length > 0 && finalProducts) {
-        const lowerTitle = String(finalProducts).toLowerCase();
-        const matchedProd = products.find((p) => {
-          const prodTitle = p.name || p.title;
-          return prodTitle && lowerTitle.includes(String(prodTitle).toLowerCase());
-        });
-        if (matchedProd) {
-          let candidateImg = matchedProd.image_url || null;
-          if (!candidateImg && typeof matchedProd.images === 'string') {
-            candidateImg = matchedProd.images.split(',')[0].trim();
-          } else if (!candidateImg && Array.isArray(matchedProd.images) && matchedProd.images.length > 0) {
-            const firstImg = matchedProd.images[0];
-            candidateImg = typeof firstImg === 'string' ? firstImg : firstImg?.url || firstImg?.src || null;
+        console.warn(
+          `[ORDER BLOCKED] Missing product_title in orderData and draft_order for conversation ${conv.id}. Skipping order insert.`
+        );
+      } else {
+        // Per-tenant atomic sequential Order ID (ORD-1, ORD-2, ...)
+        let generatedOrderId = null;
+        try {
+          const { data: seqOrderId, error: seqErr } = await supabase.rpc('next_org_order_id', {
+            p_org_id: orgId,
+          });
+          if (!seqErr && seqOrderId) {
+            generatedOrderId = String(seqOrderId);
+          } else if (seqErr) {
+            console.error('[ORDER SEQ RPC ERROR]:', seqErr.message);
           }
-          if (typeof candidateImg === 'string' && candidateImg.startsWith('http')) {
-            finalProductImage = candidateImg;
+        } catch (rpcErr) {
+          console.error('[ORDER SEQ RPC EXCEPTION]:', rpcErr.message);
+        }
+        if (!generatedOrderId) {
+          generatedOrderId = `ORD-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        }
+
+        const finalCustomerName =
+          cleanRawValue(orderData.customer_name) ||
+          cleanRawValue(orderData.customerName) ||
+          cleanRawValue(orderData.name) ||
+          cleanRawValue(orderData.fullName) ||
+          cleanRawValue(savedDraft.customer_name) ||
+          customerName ||
+          'Valued Customer';
+
+        const rawPhone =
+          cleanRawValue(orderData.phone_number) ||
+          cleanRawValue(orderData.phone) ||
+          cleanRawValue(orderData.customer_phone) ||
+          cleanRawValue(savedDraft.phone_number);
+        const finalPhone = rawPhone || (platform === 'whatsapp' ? senderId : null);
+
+        const finalAddress =
+          cleanRawValue(orderData.delivery_address) ||
+          cleanRawValue(orderData.address) ||
+          cleanRawValue(orderData.shipping_address) ||
+          cleanRawValue(savedDraft.delivery_address) ||
+          null;
+
+        const quantity = parsePositiveInt(
+          orderData.product_quantity ?? orderData.quantity ?? savedDraft.product_quantity,
+          1
+        );
+        const deliveryCharge = parseMoney(orderData.delivery_fee ?? orderData.delivery_charge, 0);
+        const subtotal = parseMoney(orderData.subtotal, 0);
+        let finalTotal = parseMoney(orderData.totalPrice ?? orderData.total_amount, 0);
+        if (finalTotal === 0 && (subtotal > 0 || deliveryCharge > 0)) {
+          finalTotal = subtotal + deliveryCharge;
+        }
+
+        const coreKeys = new Set([
+          'customer_name', 'customerName', 'name', 'fullName',
+          'phone_number', 'phone', 'customer_phone',
+          'delivery_address', 'address', 'shipping_address',
+          'product_quantity', 'quantity',
+          'product_title', 'product_name', 'products', 'orderedProducts',
+          'product_image', 'image_url',
+          'subtotal', 'totalPrice', 'total_amount', 'amount',
+          'delivery_fee', 'delivery_charge', 'delivery_zone', 'currency',
+          'custom_details',
+        ]);
+
+        // Merge custom_details from savedDraft + orderData (never double-nested)
+        const dynamicCustomDetails = {};
+        if (savedDraft.custom_details && typeof savedDraft.custom_details === 'object') {
+          Object.entries(savedDraft.custom_details).forEach(([key, value]) => {
+            const cleaned = cleanRawValue(value);
+            if (cleaned !== null) dynamicCustomDetails[key] = cleaned;
+          });
+        }
+        if (
+          orderData.custom_details &&
+          typeof orderData.custom_details === 'object' &&
+          !Array.isArray(orderData.custom_details)
+        ) {
+          Object.entries(orderData.custom_details).forEach(([key, value]) => {
+            if (key === 'custom_details') return;
+            const cleaned = cleanRawValue(value);
+            if (cleaned !== null) {
+              dynamicCustomDetails[key] = cleaned;
+            }
+          });
+        }
+
+        Object.entries(orderData).forEach(([key, value]) => {
+          if (!coreKeys.has(key) && !(key in dynamicCustomDetails)) {
+            const cleaned = cleanRawValue(value);
+            if (cleaned !== null) {
+              dynamicCustomDetails[key] = cleaned;
+            }
+          }
+        });
+
+        // Resolve product_image: AI output -> draft -> exact catalog match -> unique partial match only
+        let finalProductImage =
+          (typeof orderData.product_image === 'string' && orderData.product_image.trim().startsWith('http')
+            ? orderData.product_image.trim()
+            : null) ||
+          (typeof savedDraft.product_image === 'string' && savedDraft.product_image.trim().startsWith('http')
+            ? savedDraft.product_image.trim()
+            : null);
+
+        if (!finalProductImage && Array.isArray(products) && products.length > 0) {
+          const targetLower = String(finalProducts).toLowerCase().trim();
+          const baseLower = targetLower.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+          let matchedProd = products.find((p) => {
+            const prodTitle = String(p?.name || p?.title || '').toLowerCase().trim();
+            return prodTitle && (prodTitle === targetLower || prodTitle === baseLower);
+          });
+
+          if (!matchedProd) {
+            const partialMatches = products.filter((p) => {
+              const prodTitle = String(p?.name || p?.title || '').toLowerCase().trim();
+              return prodTitle && (targetLower.includes(prodTitle) || prodTitle.includes(baseLower));
+            });
+            if (partialMatches.length === 1) {
+              matchedProd = partialMatches[0];
+            }
+          }
+
+          if (matchedProd) {
+            const rawImg = matchedProd.image_url || matchedProd.images;
+            let candidateImg = null;
+            if (typeof rawImg === 'string') {
+              candidateImg = rawImg.split(',')[0].trim();
+            } else if (Array.isArray(rawImg) && rawImg.length > 0) {
+              candidateImg = typeof rawImg[0] === 'string' ? rawImg[0] : rawImg[0]?.url || rawImg[0]?.src || null;
+            }
+            if (typeof candidateImg === 'string' && candidateImg.startsWith('http')) {
+              finalProductImage = candidateImg;
+            }
           }
         }
-      }
 
-      const { error: orderInsertErr } = await supabase.from('orders').insert([
-        {
-          org_id: orgId,
-          order_id: generatedOrderId,
-          customer_name: finalCustomerName,
-          customer_phone: finalPhone,
-          address: finalAddress,
-          products: finalProducts,
-          product_image: finalProductImage,
-          quantity,
-          delivery_charge: deliveryCharge,
-          total_amount: finalTotal,
-          channel: platform,
-          status: 'pending',
-          custom_details: dynamicCustomDetails,
-        },
-      ]);
+        const { error: orderInsertErr } = await supabase.from('orders').insert([
+          {
+            org_id: orgId,
+            order_id: generatedOrderId,
+            customer_name: finalCustomerName,
+            customer_phone: finalPhone,
+            address: finalAddress,
+            products: finalProducts,
+            product_image: finalProductImage,
+            quantity,
+            delivery_charge: deliveryCharge,
+            total_amount: finalTotal,
+            channel: platform,
+            status: 'pending',
+            custom_details: dynamicCustomDetails,
+          },
+        ]);
 
-      if (orderInsertErr) {
-        console.error('[ORDER INSERT ERROR]:', orderInsertErr.message);
-      }
+        if (orderInsertErr) {
+          console.error('[ORDER INSERT ERROR]:', orderInsertErr.message);
+        } else {
+          // Reset draft cart to empty object {} after successful order creation
+          conv.draft_order = {};
+          await supabase
+            .from('conversations')
+            .update({ draft_order: {}, draft_updated_at: null })
+            .eq('id', conv.id);
 
-      try {
-        await syncOrderToShopify(orgId, {
-          ...orderData,
-          order_id: generatedOrderId,
-          delivery_charge: deliveryCharge,
-          totalPrice: finalTotal,
-        });
-      } catch (shopifyErr) {
-        console.warn('[SHOPIFY SYNC WARNING]:', shopifyErr.message);
-      }
+          try {
+            await syncOrderToShopify(orgId, {
+              ...orderData,
+              order_id: generatedOrderId,
+              delivery_charge: deliveryCharge,
+              totalPrice: finalTotal,
+            });
+          } catch (shopifyErr) {
+            console.warn('[SHOPIFY SYNC WARNING]:', shopifyErr.message);
+          }
 
-      try {
-        const alertMsg = `🛍️ New Order Received (${platform.toUpperCase()})!\n🆔 Order: ${generatedOrderId}\n👤 Customer: ${finalCustomerName}\n📞 Phone: ${finalPhone || 'N/A'}\n📦 Items: ${finalProducts} (Qty: ${quantity})\n🚚 Delivery: ${deliveryCharge}\n💰 Total: ${finalTotal}`;
-        await sendAlertToChannels(orgId, 'notifyOnOrderUpdate', alertMsg);
-      } catch (alertErr) {
-        console.warn('[ALERT CHANNELS WARNING]:', alertErr.message);
+          try {
+            const alertMsg = `🛍️ New Order Received (${platform.toUpperCase()})!\n🆔 Order: ${generatedOrderId}\n👤 Customer: ${finalCustomerName}\n📞 Phone: ${finalPhone || 'N/A'}\n📦 Items: ${finalProducts} (Qty: ${quantity})\n🚚 Delivery: ${deliveryCharge}\n💰 Total: ${finalTotal}`;
+            await sendAlertToChannels(orgId, 'notifyOnOrderUpdate', alertMsg);
+          } catch (alertErr) {
+            console.warn('[ALERT CHANNELS WARNING]:', alertErr.message);
+          }
+        }
       }
     }
 
