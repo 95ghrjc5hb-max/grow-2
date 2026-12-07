@@ -1,7 +1,7 @@
 // services/aiAgentService.js
 
 import { supabase } from '../config/supabase.js';
-import { searchStoreProducts } from './ragService.js';
+import { searchStoreProducts, describeProductImage } from './ragService.js';
 import { safeParseAIResponse } from './safeJsonParser.js';
 import axios from 'axios';
 import { callGroqChat } from './groqProvider.js';
@@ -149,55 +149,52 @@ export const handleCustomerMessage = async ({
 
     if (!finalSearchQuery) finalSearchQuery = cleanMsg;
 
-    // --- 3. ENTERPRISE HYBRID RAG SEARCH (Sub-10ms for Millions of Products) ---
+    // --- 3. VISION-FIRST QUERY EXTRACTION + STRICT VECTOR SEARCH ---
     let matchedProducts = [];
+    let imageScanNote = '';
 
-    if (!isImageOnly && finalSearchQuery && finalSearchQuery.length >= 2) {
+    if (imageUrl) {
       try {
-        // Supabase match_products_enterprise RPC call korbe (HNSW Vector + FTS)
+        const visionScan = await describeProductImage(imageUrl);
+        if (visionScan?.description) {
+          const textHint = strippedQuery && strippedQuery.length >= 2 ? ` ${strippedQuery}` : '';
+          finalSearchQuery = `${visionScan.description}${textHint}`.trim();
+          imageScanNote = `\n[CUSTOMER PHOTO ANALYSIS]\nQuality: ${visionScan.isBlurry ? 'BLURRY / UNCLEAR' : 'CLEAR'}\nDetected Item: ${visionScan.description}\n`;
+        }
+      } catch (e) {
+        console.error('[aiAgentService] Vision pre-scan error:', e.message);
+      }
+    }
+
+    if (finalSearchQuery && finalSearchQuery.length >= 2) {
+      try {
         matchedProducts = await searchStoreProducts({
           orgId,
           query: finalSearchQuery,
-          matchCount: 4
+          matchCount: 5,
+          minSimilarity: 0.42,
         });
       } catch (e) {
         console.error('[aiAgentService] Enterprise RAG search error:', e.message);
       }
     }
 
-    // --- 4. ENTERPRISE LIGHTWEIGHT FALLBACK (Zero Memory Bloat) ---
-    // Jodi search-e match na paoa jay, tobe kebol active in-stock top 4 item ana hobe (Vector exclude kore)
-    if (!matchedProducts || matchedProducts.length === 0) {
-      try {
-        const { data: fallbackProducts } = await supabase
-          .from('products')
-          .select('id, name, price, stock_status, image_url, images, description')
-          .eq('org_id', orgId)
-          .eq('stock_status', 'in_stock')
-          .limit(4);
-
-        matchedProducts = fallbackProducts || [];
-      } catch (err) {
-        console.error('[aiAgentService] Fallback inventory query error:', err.message);
-        matchedProducts = [];
-      }
-    }
-
-    // --- 5. ULTRA COMPACT TOKEN-OPTIMIZED CONTEXT INJECTION ---
-    let inventoryContext = 'No relevant in-stock products found in store inventory.';
+    // --- 4. ULTRA COMPACT TOKEN-OPTIMIZED CONTEXT INJECTION (NO UNRELATED FALLBACK) ---
+    let inventoryContext = 'No matching in-stock products found in store inventory.';
     if (matchedProducts && matchedProducts.length > 0) {
       inventoryContext = matchedProducts.map((p, i) => {
         const title = p.name || 'Item';
         const price = (p.price !== undefined && p.price !== null) ? p.price : 'N/A';
         const stock = p.stock_status || 'in_stock';
-        const mainImg = p.image_url || (typeof p.images === 'string' ? p.images.split(',')[0].trim() : (Array.isArray(p.images) ? p.images[0] : ''));
-const img = mainImg ? ` | Image: ${mainImg}` : '';
-        // Token save korte description theke first 100 character neya hocche
+        const mainImg = p.image_url ? String(p.image_url).split(',')[0].trim() : '';
+        const img = mainImg ? ` | Image: ${mainImg}` : '';
         const cleanDesc = (p.description && p.description !== 'EMPTY')
           ? ` | Details: ${p.description.slice(0, 100).replace(/\n/g, ' ')}`
           : '';
+        const visualInfo = p.visual_tags ? ` | Visual: ${p.visual_tags.slice(0, 160)}` : '';
+        const scoreInfo = typeof p.similarity === 'number' ? ` | Match: ${Math.round(p.similarity * 100)}%` : '';
 
-        return `${i + 1}. Product: "${title}" | Price: ${currency} ${price} | Stock: ${stock}${cleanDesc}${img}`;
+        return `${i + 1}. Product: "${title}" | Price: ${currency}${price} | Stock: ${stock}${cleanDesc}${visualInfo}${scoreInfo}${img}`;
       }).join('\n');
     }
 
@@ -293,6 +290,7 @@ ${customSystemPrompt}
 
 MATCHED STORE INVENTORY:
 ${inventoryContext}
+${imageScanNote}
 
 [STORE CURRENCY & SHIPPING RULES]
 Store Currency: ${currency}
@@ -315,9 +313,12 @@ ${optionalFieldsList}
    - NO VALIDATION ON CUSTOM FIELDS: For every custom/extra field, accept and save the EXACT raw text the customer types verbatim (even if it looks unusual, informal, or like a joke). NEVER reject, lecture, or ask the customer to re-enter a custom field value.
    - CLEAN CUSTOMER MESSAGES: NEVER expose internal system metadata such as "(custom field)", "(key: ...)", or raw stock codes like "in_stock" / "out_of_stock" in your customer-facing reply.
 
-2. INVENTORY & STOCK RULES:
-   - If an item has Stock: 'out_of_stock', politely inform the customer that it is currently unavailable and suggest in-stock alternatives. DO NOT confirm orders for out-of-stock items.
-   - ABSOLUTE PRICING INTEGRITY: You MUST state ONLY the exact numerical price specified in [MATCHED STORE INVENTORY]. NEVER guess or change prices. If a product is not listed, politely state it is unavailable.
+2. INVENTORY, PHOTO MATCHING & DISAMBIGUATION RULES (STRICT):
+   - RULE A (Vague Text Inquiry with Multiple Matches): If the customer sends text WITHOUT a photo (e.g., "shirt ase ki?", "watch ache?") and 2 or more different products in [MATCHED STORE INVENTORY] match that category/type, DO NOT guess or pick one randomly. Politely say you are not sure which exact item they mean and ask them to send a photo of the product (in their language). Set "image_url": null and "image_urls": [].
+   - RULE B (Clear Photo + Single Exact Match): If the customer sends a clear photo and ONE product in [MATCHED STORE INVENTORY] genuinely matches the item in the photo (compare BOTH the photo AND each item's "Visual" tags — even if the merchant named the product something short like "shirt"), confirm it is in stock, state its exact price and stock status, and return its exact Image URL in "image_url" (and "image_urls": []).
+   - RULE C (No Match / Not in Stock): If [MATCHED STORE INVENTORY] says no matching products OR NONE of the listed items genuinely match the customer's photo/request, clearly inform them that it is currently not in stock / unavailable (in their language). NEVER substitute, guess, or push an unrelated product. Set "image_url": null and "image_urls": [].
+   - RULE D (Blurry Photo OR 2-3 Similar Matches): If the customer's photo is BLURRY/UNCLEAR OR 2 to 3 products in [MATCHED STORE INVENTORY] look visually similar to the customer's photo, DO NOT pick just one. Put those 2 to 3 candidate products' exact Image URLs from [MATCHED STORE INVENTORY] into "image_urls": ["url1", "url2", ...], set "image_url": null, and politely ask "Which one of these are you looking for?" (in the customer's language).
+   - ABSOLUTE PRICING INTEGRITY: State ONLY the exact numerical price specified in [MATCHED STORE INVENTORY]. NEVER guess or change prices.
 
 3. MULTI-ITEM & NUMERIC QUANTITY HANDLING:
    - Handle single items, multiple quantities, or multiple different products seamlessly.
@@ -353,7 +354,8 @@ ${optionalFieldsList}
 Respond ONLY with valid JSON in this exact schema:
 {
   "reply": "Conversational reply strictly in ${isAutoLang ? "the customer's exact language, script, dialect, and tone" : `${selectedLang.name} (${selectedLang.native})`} (* bullets). Answer product questions accurately, handle order checkout details smoothly, and summarize orders. STRICT RULE: NEVER write or output raw image URLs/links inside this reply text under any circumstances.",
-  "image_url": "CRITICAL UNIVERSAL VISUAL RULE: Return the main product image URL ONLY under two conditions: (1) The FIRST time a customer inquires about a specific product in the conversation, return its image_url along with details. (2) The customer expresses any intent to see pictures, photos, or visual appearances of a product in ANY language, alphabet, script, or dialect worldwide (e.g. single words, slang, or full sentences). DO NOT return image_url for greetings ('hi', 'hello') or during follow-up messages (such as asking price, stock, specs, delivery charges) if images were already sent earlier in the conversation history. Otherwise, strictly return null.",
+  "image_url": "Return ONE exact Image URL from [MATCHED STORE INVENTORY] ONLY for a single exact product match (Rule B) or when the customer explicitly asks to see one specific product's photo. Set to null if using image_urls, asking for a photo (Rule A), out of stock (Rule C), or greetings.",
+  "image_urls": ["Use ONLY for Rule D (blurry photo or 2-3 similar matching products). Put 2-3 exact Image URLs from [MATCHED STORE INVENTORY] here and set image_url to null. Otherwise return an empty array []."],
   "orderData": null,
   "handover": false
 }
@@ -417,7 +419,8 @@ When the customer explicitly CONFIRMS the order, output "orderData" with exact c
     const parsedResponse = safeParseAIResponse(rawResponse);
 
     if (parsedResponse?.orderData) {
-        parsedResponse.image_url = null;
+      parsedResponse.image_url = null;
+      parsedResponse.image_urls = [];
     }
 
     return parsedResponse;
@@ -427,6 +430,7 @@ When the customer explicitly CONFIRMS the order, output "orderData" with exact c
       reply: 'We are experiencing high traffic, connecting you to human support.',
       orderData: null,
       image_url: null,
+      image_urls: [],
       handover: true
     };
   }

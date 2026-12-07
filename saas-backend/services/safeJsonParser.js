@@ -4,6 +4,7 @@ const FALLBACK_RESPONSE = Object.freeze({
   reply: "Thank you for reaching out. How can I assist you with our products today?",
   orderData: null,
   image_url: null,
+  image_urls: [],
   handover: false
 });
 
@@ -34,12 +35,20 @@ export function safeParseAIResponse(rawContent) {
              aiReply = "I understand. Let me check our inventory for you."; 
           }
 
-          return {
-            reply: aiReply.trim(),
-            image_url: parsed.image_url && parsed.image_url !== 'null' ? parsed.image_url : null,
-            orderData: parsed.orderData || null,
-            handover: parsed.handover === true
-          };
+          const cleanImageUrls = Array.isArray(parsed.image_urls)
+          ? parsed.image_urls
+              .filter(u => typeof u === 'string' && u.trim().startsWith('http'))
+              .map(u => u.trim())
+              .slice(0, 3)
+          : [];
+
+        return {
+          reply: aiReply.trim(),
+          image_url: parsed.image_url && parsed.image_url !== 'null' ? parsed.image_url : null,
+          image_urls: cleanImageUrls,
+          orderData: parsed.orderData || null,
+          handover: parsed.handover === true
+        };
         }
       } catch (jsonError) {
         console.error("[JSON Parse Error]:", jsonError.message);
@@ -61,6 +70,7 @@ export function safeParseAIResponse(rawContent) {
         reply: cleanText,
         orderData: null,
         image_url: null,
+        image_urls: [],
         handover: false
       };
     }

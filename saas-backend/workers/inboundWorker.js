@@ -483,12 +483,6 @@ export const inboundWorker = new Worker(
       return { status: 'skipped', reason: 'human_takeover_active' };
     }
 
-    // 5B. Single Customer Pause Guard: Do not run AI if paused for this conversation
-    if (conv.ai_active === false) {
-      console.log(`[AI PAUSED] Bot is paused by human agent for conversation ${conv.id}. Skipping bot reply.`);
-      return { status: 'skipped', reason: 'human_takeover_active' };
-    }
-
     // 6. Fetch Store Products & Chat History
     const { data: products } = await supabase
       .from('products')
@@ -571,7 +565,11 @@ export const inboundWorker = new Worker(
         typeof aiResponse?.image_url === 'string' &&
         aiResponse.image_url.startsWith('http')
           ? aiResponse.image_url
-          : null;
+          : (Array.isArray(aiResponse?.image_urls) &&
+             typeof aiResponse.image_urls[0] === 'string' &&
+             aiResponse.image_urls[0].startsWith('http')
+              ? aiResponse.image_urls[0]
+              : null);
 
       const savedMsg = await insertMessageSafe({
         conversation_id: conv.id,
@@ -602,70 +600,76 @@ export const inboundWorker = new Worker(
         .eq('id', conv.id);
     }
 
-    // 10. Enqueue Product Images (1 to max 6 images, only if matched in DB)
+    // 10. Enqueue Product Images (supports 2-3 candidate options OR single exact product gallery, strictly DB-verified)
+    const extractProdUrls = (p) => {
+      const raw = p?.images || p?.image_url || '';
+      if (Array.isArray(raw)) {
+        return raw.map((u) => (typeof u === 'string' ? u : u?.src || u?.url || '').trim()).filter(Boolean);
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+          try {
+            return JSON.parse(trimmed).map((u) => String(u).trim()).filter(Boolean);
+          } catch {
+            return [trimmed];
+          }
+        }
+        return trimmed.split(',').map((u) => u.trim()).filter(Boolean);
+      }
+      return [];
+    };
+
+    const replyImagesList =
+      typeof aiResponse === 'object' && Array.isArray(aiResponse?.image_urls)
+        ? aiResponse.image_urls.filter((u) => typeof u === 'string' && u.startsWith('http'))
+        : [];
     const replyImage = typeof aiResponse === 'object' ? aiResponse?.image_url : null;
-    if (replyImage) {
-      const matchedProd = (products || []).find(
-        (p) =>
-          p.image_url === replyImage ||
-          (typeof p.images === 'string' && p.images.includes(replyImage)) ||
-          (Array.isArray(p.images) && p.images.includes(replyImage))
-      );
+
+    let imagesToSend = [];
+
+    if (replyImagesList.length > 0) {
+      // Multi-candidate clarification ("ei gular moddhe konta?") — max 3 DB-verified URLs
+      const allValidStoreUrls = new Set((products || []).flatMap(extractProdUrls));
+      imagesToSend = [...new Set(replyImagesList)]
+        .filter((u) => allValidStoreUrls.has(u.trim()))
+        .slice(0, 3);
+   } else if (typeof replyImage === 'string' && replyImage.trim()) {
+      // Single exact product match — send that product's gallery (max 6)
+      const matchedProd = (products || []).find((p) => extractProdUrls(p).includes(replyImage.trim()));
 
       if (!matchedProd) {
         console.warn(`[IMAGE] AI returned image not found in store products, skipping: ${replyImage}`);
       } else {
-        let imagesToSend = [];
-        const rawImages = matchedProd.images || matchedProd.image_url || replyImage;
+        imagesToSend = extractProdUrls(matchedProd).slice(0, 6);
+      }
+    }
 
-        if (Array.isArray(rawImages)) {
-          imagesToSend = rawImages;
-        } else if (typeof rawImages === 'string') {
-          const trimmed = rawImages.trim();
-          if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-            try {
-              imagesToSend = JSON.parse(trimmed);
-            } catch (e) {
-              imagesToSend = [trimmed];
-            }
-          } else if (trimmed.includes(',')) {
-            imagesToSend = trimmed.split(',').map((u) => u.trim()).filter(Boolean);
-          } else {
-            imagesToSend = [trimmed];
-          }
-        }
+    for (let i = 0; i < imagesToSend.length; i++) {
+      const cleanUrl = imagesToSend[i];
+      if (cleanUrl && cleanUrl.startsWith('http')) {
+        const imagePayload =
+          platform === 'whatsapp'
+            ? { type: 'image', image: { link: cleanUrl } }
+            : {
+                attachment: {
+                  type: 'image',
+                  payload: { url: cleanUrl, is_reusable: true },
+                },
+              };
 
-        imagesToSend = imagesToSend.slice(0, 6);
-
-        for (let i = 0; i < imagesToSend.length; i++) {
-          const imgUrl = imagesToSend[i];
-          const cleanUrl = typeof imgUrl === 'string' ? imgUrl : imgUrl?.src || imgUrl?.url;
-
-          if (cleanUrl && cleanUrl.startsWith('http')) {
-            const imagePayload =
-              platform === 'whatsapp'
-                ? { type: 'image', image: { link: cleanUrl } }
-                : {
-                    attachment: {
-                      type: 'image',
-                      payload: { url: cleanUrl, is_reusable: true },
-                    },
-                  };
-
-            await enqueueOutboundMessage({
-              platform,
-              orgId,
-              integrationId,
-              recipientId: senderId,
-              messagePayload: imagePayload,
-              conversationId: conv.id,
-              senderType: 'bot',
-              isHandoverMessage: isHandover,
-              priority: 2,
-              delay: (i + 1) * 350,
-            });
-          }
-        }
+        await enqueueOutboundMessage({
+          platform,
+          orgId,
+          integrationId,
+          recipientId: senderId,
+          messagePayload: imagePayload,
+          conversationId: conv.id,
+          senderType: 'bot',
+          isHandoverMessage: isHandover,
+          priority: 2,
+          delay: (i + 1) * 350,
+        });
       }
     }
 

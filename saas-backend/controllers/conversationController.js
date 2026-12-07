@@ -1,7 +1,47 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { writeFile, readFile, unlink } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import ffmpegPath from 'ffmpeg-static';
 import { supabase } from '../config/supabase.js';
 import { enqueueOutboundMessage } from '../services/queueService.js';
 import { checkAndIncrementMetaUsage } from '../services/usageService.js';
+
+const execFileAsync = promisify(execFile);
+
+// Convert any browser voice recording (Safari m4a, Chrome webm, Firefox ogg) to clean MP3
+async function convertAudioToMp3(inputBuffer, inputExt = 'webm') {
+  if (!ffmpegPath) {
+    throw new Error('ffmpeg binary not available');
+  }
+  const tempId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const inputPath = path.join(os.tmpdir(), `grow-in-${tempId}.${inputExt}`);
+  const outputPath = path.join(os.tmpdir(), `grow-out-${tempId}.mp3`);
+
+  try {
+    await writeFile(inputPath, inputBuffer);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        '-y',
+        '-i', inputPath,
+        '-vn',
+        '-acodec', 'libmp3lame',
+        '-ar', '44100',
+        '-ac', '1',
+        '-b:a', '64k',
+        '-f', 'mp3',
+        outputPath,
+      ],
+      { timeout: 15000 }
+    );
+    return await readFile(outputPath);
+  } finally {
+    await Promise.allSettled([unlink(inputPath), unlink(outputPath)]);
+  }
+}
 
 export const getConversations = async (req, res) => {
   try {
@@ -235,51 +275,70 @@ export const sendManualMessage = async (req, res) => {
       }
     }
 
-    // 3B. Validate & Upload Voice Audio (OGG, MP4/M4A, MP3/MPEG, WEBM, Max 10MB)
+    // 3B. Validate, Transcode to Clean MP3, & Upload Voice Audio (WhatsApp + Meta + Safari Safe)
     if (audioBase64) {
       const cleanMime = String(audioMimeType || 'audio/ogg').split(';')[0].trim().toLowerCase();
-      const allowedAudioMimes = {
-        'audio/ogg': { ext: 'ogg', contentType: 'audio/ogg' },
-        'audio/opus': { ext: 'ogg', contentType: 'audio/ogg' },
-        'audio/mp4': { ext: 'm4a', contentType: 'audio/mp4' },
-        'audio/aac': { ext: 'm4a', contentType: 'audio/mp4' },
-        'audio/x-m4a': { ext: 'm4a', contentType: 'audio/mp4' },
-        'audio/mpeg': { ext: 'mp3', contentType: 'audio/mpeg' },
-        'audio/mp3': { ext: 'mp3', contentType: 'audio/mpeg' },
-        'audio/webm': { ext: 'ogg', contentType: 'audio/ogg' },
-        'video/webm': { ext: 'ogg', contentType: 'audio/ogg' },
+      const allowedInputExts = {
+        'audio/ogg': 'ogg',
+        'audio/opus': 'ogg',
+        'audio/mp4': 'm4a',
+        'audio/aac': 'aac',
+        'audio/x-m4a': 'm4a',
+        'audio/mpeg': 'mp3',
+        'audio/mp3': 'mp3',
+        'audio/webm': 'webm',
+        'video/webm': 'webm',
+        'audio/wav': 'wav',
       };
 
-      const matchedAudio = allowedAudioMimes[cleanMime];
-      if (!matchedAudio) {
+      const inputExt = allowedInputExts[cleanMime];
+      if (!inputExt) {
         return res.status(400).json({
           success: false,
-          error: `Invalid audio format (${cleanMime}). Allowed: OGG, MP4/M4A, MP3, WEBM.`,
+          error: `Invalid audio format (${cleanMime}). Allowed: OGG, MP4/M4A, MP3, WEBM, WAV.`,
         });
       }
 
-      const base64Clean = String(audioBase64).replace(/^data:[^;]+(?:;codecs=[^;]+)?;base64,/, '');
-      const buffer = Buffer.from(base64Clean, 'base64');
+      const base64Clean = String(audioBase64).replace(/^data:[^,]+,/, '');
+      const rawBuffer = Buffer.from(base64Clean, 'base64');
 
-      if (buffer.byteLength < 100) {
+      if (rawBuffer.byteLength < 100) {
         return res.status(400).json({
           success: false,
           error: 'Voice recording is empty or too short.',
         });
       }
 
-      if (buffer.byteLength > 10 * 1024 * 1024) {
+      if (rawBuffer.byteLength > 10 * 1024 * 1024) {
         return res.status(400).json({
           success: false,
           error: 'Voice message exceeds the maximum 10MB file size limit.',
         });
       }
 
-      const filePath = `${orgId}/outbound/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${matchedAudio.ext}`;
+      let finalBuffer;
+      try {
+        finalBuffer = await convertAudioToMp3(rawBuffer, inputExt);
+      } catch (convErr) {
+        console.error('[AUDIO TRANSCODE ERROR]:', convErr.message);
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to process voice recording.',
+        });
+      }
+
+      if (!finalBuffer || finalBuffer.byteLength < 100) {
+        return res.status(400).json({
+          success: false,
+          error: 'Processed voice recording is empty.',
+        });
+      }
+
+      const filePath = `${orgId}/outbound/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.mp3`;
 
       const { error: uploadErr } = await supabase.storage
         .from('chat-media')
-        .upload(filePath, buffer, { contentType: matchedAudio.contentType, upsert: false });
+        .upload(filePath, finalBuffer, { contentType: 'audio/mpeg', upsert: false });
 
       if (uploadErr) {
         console.error('[SUPABASE AUDIO UPLOAD ERROR]:', uploadErr.message);

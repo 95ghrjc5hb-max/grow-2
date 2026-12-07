@@ -40,14 +40,15 @@ import { embedAndSaveProduct } from '../services/ragService.js';
       return res.status(500).json({ error: insertError.message });
     }
 
-    // Background auto-embedding trigger
+    // Background auto-embedding + Auto-Vision indexing trigger
     setImmediate(async () => {
-      console.log(`[Auto-Embedding] Generating vector for: ${product.id}`);
+      console.log(`[Auto-Embedding] Generating vector + vision tags for: ${product.id}`);
       await embedAndSaveProduct(product.id, {
         name: product.name,
         price: product.price,
         stock_status: product.stock_status,
-        description: product.description
+        description: product.description,
+        image_url: product.image_url
       });
     });
 
@@ -91,13 +92,14 @@ export async function updateProduct(req, res) {
       return res.status(500).json({ error: updateError.message });
     }
 
-    // Re-generate embedding if textual content changed
+    // Re-generate embedding + visual tags on update
     setImmediate(async () => {
       await embedAndSaveProduct(id, {
         name: updatedProduct.name,
         price: updatedProduct.price,
         stock_status: updatedProduct.stock_status,
-        description: updatedProduct.description
+        description: updatedProduct.description,
+        image_url: updatedProduct.image_url
       });
     });
 
