@@ -15,6 +15,8 @@ const EDITABLE_ORDER_COLUMNS = new Set([
   'customer_phone',
   'address',
   'products',
+  'items',
+  'product_image',
   'quantity',
   'delivery_charge',
   'total_amount',
@@ -222,10 +224,10 @@ export const updateOrder = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid update payload.' });
     }
 
-    // Fetch existing order first for tenant verification, status diff, and hidden custom_details preservation
+    // Fetch existing order first for tenant verification, status diff, delivery fallback, and hidden custom_details preservation
     const { data: existing, error: fetchErr } = await supabase
       .from('orders')
-      .select('id, status, custom_details')
+      .select('id, status, custom_details, delivery_charge')
       .eq('id', id)
       .eq('org_id', orgId)
       .maybeSingle();
@@ -269,14 +271,25 @@ export const updateOrder = async (req, res) => {
         if (value === null || typeof value !== 'object' || Array.isArray(value)) {
           return res.status(400).json({ success: false, error: 'custom_details must be an object.' });
         }
-        // Preserve hidden custom fields stored in DB while updating edited fields
-        const mergedCustomDetails = {
-          ...(existing.custom_details &&
+       // Preserve hidden custom fields stored in DB (handles both object and legacy stringified JSON)
+        let existingCustomObj = {};
+        if (typeof existing.custom_details === 'string') {
+          try {
+            const parsed = JSON.parse(existing.custom_details);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              existingCustomObj = parsed;
+            }
+          } catch {
+            existingCustomObj = {};
+          }
+        } else if (
+          existing.custom_details &&
           typeof existing.custom_details === 'object' &&
           !Array.isArray(existing.custom_details)
-            ? existing.custom_details
-            : {}),
-        };
+        ) {
+          existingCustomObj = existing.custom_details;
+        }
+        const mergedCustomDetails = { ...existingCustomObj };
 
         for (const [customKey, customVal] of Object.entries(value)) {
           if (customVal === null || customVal === undefined || String(customVal).trim() === '') {
@@ -288,12 +301,71 @@ export const updateOrder = async (req, res) => {
         }
 
         updatePayload.custom_details = mergedCustomDetails;
+      } else if (key === 'items') {
+        if (!Array.isArray(value) || value.length === 0) {
+          return res.status(400).json({ success: false, error: 'Order must contain at least one item.' });
+        }
+        const normalizedItems = [];
+        for (const rawItem of value) {
+          if (!rawItem || typeof rawItem !== 'object') {
+            return res.status(400).json({ success: false, error: 'Invalid item entry in items list.' });
+          }
+          const title = String(rawItem.product_title || rawItem.name || rawItem.title || '').trim();
+          if (!title) {
+            return res.status(400).json({ success: false, error: 'Every order item must have a product name.' });
+          }
+          const qty = parseInt(rawItem.quantity, 10);
+          if (!Number.isFinite(qty) || qty < 1) {
+            return res.status(400).json({ success: false, error: `Quantity for "${title}" must be 1 or more.` });
+          }
+          const unitPrice =
+            rawItem.unit_price === '' || rawItem.unit_price === null || rawItem.unit_price === undefined
+              ? 0
+              : parseFloat(rawItem.unit_price);
+          if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+            return res.status(400).json({ success: false, error: `Unit price for "${title}" must be 0 or greater.` });
+          }
+          const lineTotal = Math.round(unitPrice * qty * 100) / 100;
+          const img =
+            typeof rawItem.product_image === 'string' && rawItem.product_image.trim().startsWith('http')
+              ? rawItem.product_image.trim()
+              : null;
+
+          normalizedItems.push({
+            product_title: title,
+            product_image: img,
+            unit_price: unitPrice,
+            quantity: qty,
+            line_total: lineTotal,
+          });
+        }
+        updatePayload.items = normalizedItems;
+      } else if (key === 'product_image') {
+        const trimmedImg = typeof value === 'string' ? value.trim() : '';
+        updatePayload.product_image = trimmedImg.startsWith('http') ? trimmedImg : null;
       } else if (key === 'customer_phone' || key === 'address') {
         const trimmed = value === null ? '' : String(value).trim();
         updatePayload[key] = trimmed || null;
       } else {
         updatePayload[key] = value === null ? '' : String(value).trim();
       }
+    }
+
+    // Always recalculate summary fields & total_amount from items + delivery on the backend
+    if (Array.isArray(updatePayload.items) && updatePayload.items.length > 0) {
+      updatePayload.quantity = updatePayload.items.reduce((sum, it) => sum + it.quantity, 0);
+      updatePayload.products =
+        updatePayload.items.length === 1
+          ? updatePayload.items[0].product_title
+          : updatePayload.items.map((it) => `${it.quantity}x ${it.product_title}`).join(', ');
+      updatePayload.product_image = updatePayload.items.find((it) => it.product_image)?.product_image || null;
+
+      const computedSub = updatePayload.items.reduce((sum, it) => sum + (it.line_total || 0), 0);
+      const effectiveDelivery =
+        updatePayload.delivery_charge !== undefined
+          ? updatePayload.delivery_charge
+          : Number(existing.delivery_charge || 0);
+      updatePayload.total_amount = Math.round((computedSub + effectiveDelivery) * 100) / 100;
     }
 
     if (Object.keys(updatePayload).length === 0) {

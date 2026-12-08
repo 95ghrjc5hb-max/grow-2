@@ -12,6 +12,8 @@ import {
   Package,
   ChevronLeft,
   ChevronRight,
+  Plus,
+  Minus,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -69,6 +71,72 @@ function getCustomDetailsObj(order) {
     return raw;
   }
   return {};
+}
+
+// Safely extract multi-product items array (with clean fallback for legacy single-product orders)
+function getOrderItems(order) {
+  let rawItems = order?.items;
+  if (typeof rawItems === "string") {
+    try {
+      rawItems = JSON.parse(rawItems);
+    } catch {
+      rawItems = [];
+    }
+  }
+
+  if (Array.isArray(rawItems) && rawItems.length > 0) {
+    const cleaned = rawItems
+      .map((it) => {
+        const title = String(it?.product_title || it?.name || it?.title || "").trim();
+        if (!title) return null;
+        const qty = Math.max(1, parseInt(it?.quantity, 10) || 1);
+        const rawUnit = Number(it?.unit_price);
+        const rawLine = Number(it?.line_total);
+        let unitPrice = Number.isFinite(rawUnit) && rawUnit >= 0 ? rawUnit : 0;
+        const lineTotal =
+          Number.isFinite(rawLine) && rawLine >= 0
+            ? rawLine
+            : Math.round(unitPrice * qty * 100) / 100;
+        if (unitPrice === 0 && lineTotal > 0) {
+          unitPrice = Math.round((lineTotal / qty) * 100) / 100;
+        }
+        const img =
+          typeof it?.product_image === "string" && it.product_image.trim().startsWith("http")
+            ? it.product_image.trim()
+            : null;
+        return {
+          product_title: title,
+          product_image: img,
+          unit_price: unitPrice,
+          quantity: qty,
+          line_total: lineTotal,
+        };
+      })
+      .filter(Boolean);
+
+    if (cleaned.length > 0) return cleaned;
+  }
+
+  const legacyQty = Math.max(1, parseInt(order?.quantity, 10) || 1);
+  const legacySub = Math.max(
+    0,
+    Number(order?.total_amount || 0) - Number(order?.delivery_charge || 0)
+  );
+  const inferredUnitPrice =
+    legacySub > 0 ? Math.round((legacySub / legacyQty) * 100) / 100 : 0;
+
+  return [
+    {
+      product_title: order?.products || "—",
+      product_image:
+        typeof order?.product_image === "string" && order.product_image.trim().startsWith("http")
+          ? order.product_image.trim()
+          : null,
+      unit_price: inferredUnitPrice,
+      quantity: legacyQty,
+      line_total: legacySub,
+    },
+  ];
 }
 
 function formatMoney(amount, currencySymbol) {
@@ -264,6 +332,16 @@ export default function OrderManagement() {
     }
   };
 
+ const computeItemsSubtotal = (itemsList) => {
+    return (itemsList || []).reduce((sum, it) => {
+      const price = parseFloat(it.unit_price);
+      const qty = parseInt(it.quantity, 10);
+      const safePrice = Number.isFinite(price) && price > 0 ? price : 0;
+      const safeQty = Number.isFinite(qty) && qty > 0 ? qty : 0;
+      return sum + safePrice * safeQty;
+    }, 0);
+  };
+
   const handleEditOpen = (order) => {
     const existingCustom = getCustomDetailsObj(order);
     const customValues = {};
@@ -272,27 +350,105 @@ export default function OrderManagement() {
       customValues[col.id] = val !== undefined && val !== null ? String(val) : "";
     });
 
+    const initialItems = getOrderItems(order).map((it) => ({
+      product_title: it.product_title === "—" ? "" : it.product_title,
+      product_image: it.product_image || "",
+      unit_price: String(it.unit_price ?? 0),
+      quantity: String(it.quantity ?? 1),
+    }));
+
+    const parsedDelivery = Number(order.delivery_charge || 0);
+    const safeDelivery = Number.isFinite(parsedDelivery) && parsedDelivery >= 0 ? parsedDelivery : 0;
+
     setEditOrder(order);
     setEditForm({
       customer_name: order.customer_name || "",
       customer_phone: order.customer_phone || "",
       address: order.address || "",
-      products: order.products || "",
-      quantity: String(order.quantity ?? 1),
-      delivery_charge: String(order.delivery_charge ?? 0),
-      total_amount: String(order.total_amount ?? 0),
+      items: initialItems,
+      delivery_charge: String(safeDelivery),
       status: order.status || "pending",
       custom_details: customValues,
+    });
+  };
+
+  const handleEditItemField = (index, field, value) => {
+    setEditForm((prev) => ({
+      ...prev,
+      items: (prev.items || []).map((it, idx) =>
+        idx === index ? { ...it, [field]: value } : it
+      ),
+    }));
+  };
+
+  const handleEditItemQtyStep = (index, delta) => {
+    setEditForm((prev) => ({
+      ...prev,
+      items: (prev.items || []).map((it, idx) => {
+        if (idx !== index) return it;
+        const current = parseInt(it.quantity, 10) || 1;
+        return { ...it, quantity: String(Math.max(1, current + delta)) };
+      }),
+    }));
+  };
+
+  const handleAddEditItem = () => {
+    setEditForm((prev) => ({
+      ...prev,
+      items: [
+        ...(prev.items || []),
+        { product_title: "", product_image: "", unit_price: "0", quantity: "1" },
+      ],
+    }));
+  };
+
+  const handleRemoveEditItem = (index) => {
+    setEditForm((prev) => {
+      const current = prev.items || [];
+      if (current.length <= 1) return prev;
+      return {
+        ...prev,
+        items: current.filter((_, idx) => idx !== index),
+      };
     });
   };
 
   const handleEditSave = async () => {
     if (!editOrder || isSavingEdit) return;
 
-    const parsedQty = parseInt(editForm.quantity, 10);
-    if (!Number.isFinite(parsedQty) || parsedQty < 1) {
-      toast({ title: "Quantity must be 1 or greater", variant: "destructive" });
+    const rawItems = editForm.items || [];
+    if (rawItems.length === 0) {
+      toast({ title: "Order must have at least one product", variant: "destructive" });
       return;
+    }
+
+    const normalizedItems = [];
+    for (const it of rawItems) {
+      const title = String(it.product_title || "").trim();
+      if (!title) {
+        toast({ title: "Every product row must have a name", variant: "destructive" });
+        return;
+      }
+      const qty = parseInt(it.quantity, 10);
+      if (!Number.isFinite(qty) || qty < 1) {
+        toast({ title: `Quantity for "${title}" must be 1 or greater`, variant: "destructive" });
+        return;
+      }
+      const unitPrice = it.unit_price === "" ? 0 : parseFloat(it.unit_price);
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        toast({ title: `Price for "${title}" must be 0 or greater`, variant: "destructive" });
+        return;
+      }
+      normalizedItems.push({
+        product_title: title,
+        product_image:
+          typeof it.product_image === "string" && it.product_image.trim().startsWith("http")
+            ? it.product_image.trim()
+            : null,
+        unit_price: unitPrice,
+        quantity: qty,
+        line_total: Math.round(unitPrice * qty * 100) / 100,
+      });
     }
 
     const parsedDelivery = parseFloat(editForm.delivery_charge);
@@ -301,11 +457,14 @@ export default function OrderManagement() {
       return;
     }
 
-    const parsedTotal = parseFloat(editForm.total_amount);
-    if (!Number.isFinite(parsedTotal) || parsedTotal < 0) {
-      toast({ title: "Total amount must be 0 or greater", variant: "destructive" });
-      return;
-    }
+    const totalQty = normalizedItems.reduce((sum, it) => sum + it.quantity, 0);
+    const computedSubtotal = normalizedItems.reduce((sum, it) => sum + it.line_total, 0);
+    const computedTotal = Math.round((computedSubtotal + parsedDelivery) * 100) / 100;
+    const productsSummary =
+      normalizedItems.length === 1
+        ? normalizedItems[0].product_title
+        : normalizedItems.map((it) => `${it.quantity}x ${it.product_title}`).join(", ");
+    const primaryImage = normalizedItems.find((it) => it.product_image)?.product_image || null;
 
     try {
       setIsSavingEdit(true);
@@ -313,10 +472,12 @@ export default function OrderManagement() {
         customer_name: editForm.customer_name,
         customer_phone: editForm.customer_phone,
         address: editForm.address,
-        products: editForm.products,
-        quantity: parsedQty,
+        items: normalizedItems,
+        products: productsSummary,
+        product_image: primaryImage,
+        quantity: totalQty,
         delivery_charge: parsedDelivery,
-        total_amount: parsedTotal,
+        total_amount: computedTotal,
         status: editForm.status || "pending",
         custom_details: editForm.custom_details || {},
       };
@@ -489,10 +650,11 @@ export default function OrderManagement() {
                     {search ? "No matching orders found." : "No orders found yet."}
                   </td>
                 </tr>
-              ) : (
+             ) : (
                 paginatedOrders.map((order) => {
                   const customDetails = getCustomDetailsObj(order);
                   const orderDate = formatOrderDate(order.created_at);
+                  const orderItems = getOrderItems(order);
 
                   return (
                     <tr
@@ -532,22 +694,45 @@ export default function OrderManagement() {
                         {order.address || "—"}
                       </td>
 
-                      {/* PRODUCT + THUMBNAIL */}
+                     {/* PRODUCT + THUMBNAIL (1 line per item) */}
                       <td className="p-4">
-                        <div className="flex items-center gap-2.5 min-w-[160px] max-w-[240px]">
-                          <ProductThumb src={order.product_image} alt={order.products} />
-                          <span
-                            className="text-sm text-slate-200 truncate"
-                            title={order.products || ""}
-                          >
-                            {order.products || "—"}
-                          </span>
+                        <div className="flex flex-col gap-2 min-w-[200px] max-w-[270px]">
+                          {orderItems.map((item, idx) => (
+                            <div
+                              key={`${order.id}-item-${idx}`}
+                              className="flex items-center gap-2.5 h-9"
+                            >
+                              <ProductThumb src={item.product_image} alt={item.product_title} />
+                              <div className="min-w-0 flex-1">
+                                <div
+                                  className="text-sm text-slate-200 leading-tight truncate"
+                                  title={item.product_title}
+                                >
+                                  {item.product_title}
+                                </div>
+                                {item.unit_price > 0 && (
+                                  <div className="text-[11px] text-slate-500 leading-tight">
+                                    {formatMoney(item.unit_price, currencySymbol)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       </td>
 
-                      {/* QTY */}
-                      <td className="p-4 text-sm font-mono text-slate-200 text-center whitespace-nowrap">
-                        {order.quantity ?? 1}
+                      {/* QTY (aligned row-by-row with PRODUCT) */}
+                      <td className="p-4 text-center whitespace-nowrap">
+                        <div className="flex flex-col gap-2 items-center">
+                          {orderItems.map((item, idx) => (
+                            <div
+                              key={`${order.id}-qty-${idx}`}
+                              className="h-9 flex items-center justify-center text-sm font-mono font-medium text-slate-200"
+                            >
+                              {item.quantity}
+                            </div>
+                          ))}
+                        </div>
                       </td>
 
                       {/* DELIVERY CHARGE */}
@@ -708,31 +893,11 @@ export default function OrderManagement() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="sm:col-span-2">
-                <label className="text-xs text-slate-400 mb-1.5 block">Product</label>
-                <Input
-                  value={editForm.products || ""}
-                  onChange={(e) => setEditForm({ ...editForm, products: e.target.value })}
-                  className="bg-white/5 border-white/10 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-slate-400 mb-1.5 block">Quantity</label>
-                <Input
-                  type="number"
-                  min="1"
-                  value={editForm.quantity ?? "1"}
-                  onChange={(e) => setEditForm({ ...editForm, quantity: e.target.value })}
-                  className="bg-white/5 border-white/10 text-white"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+           {/* Delivery + Custom Fields side-by-side + Status */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="text-xs text-slate-400 mb-1.5 block">
-                  Delivery Charge ({currencySymbol})
+                  Delivery ({currencySymbol})
                 </label>
                 <Input
                   type="number"
@@ -743,19 +908,25 @@ export default function OrderManagement() {
                   className="bg-white/5 border-white/10 text-white"
                 />
               </div>
-              <div>
-                <label className="text-xs text-slate-400 mb-1.5 block">
-                  Total ({currencySymbol})
-                </label>
-                <Input
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={editForm.total_amount ?? "0"}
-                  onChange={(e) => setEditForm({ ...editForm, total_amount: e.target.value })}
-                  className="bg-white/5 border-white/10 text-white"
-                />
-              </div>
+              {extraColumns.map((col) => (
+                <div key={col.id}>
+                  <label className="text-xs text-teal-400/90 mb-1.5 block">{col.label}</label>
+                  <Input
+                    value={editForm.custom_details?.[col.id] || ""}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({
+                        ...prev,
+                        custom_details: {
+                          ...(prev.custom_details || {}),
+                          [col.id]: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={`Enter ${col.label}...`}
+                    className="bg-white/5 border-white/10 text-white placeholder:text-slate-500"
+                  />
+                </div>
+              ))}
               <div>
                 <label className="text-xs text-slate-400 mb-1.5 block">Status</label>
                 <select
@@ -772,45 +943,143 @@ export default function OrderManagement() {
               </div>
             </div>
 
-            {/* Dynamic Custom Fields Section */}
-            {extraColumns.length > 0 && (
-              <div className="pt-3 border-t border-white/10 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wider text-teal-400">
-                  Custom Checkout Fields
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {extraColumns.map((col) => (
-                    <div key={col.id}>
-                      <label className="text-xs text-slate-400 mb-1.5 block">{col.label}</label>
+            {/* Order Items Editor */}
+            <div className="pt-2 border-t border-white/10 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold uppercase tracking-wider text-teal-400">
+                  Order Items ({(editForm.items || []).length})
+                </label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleAddEditItem}
+                  className="h-7 px-2.5 text-xs border-white/10 bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Manual
+                </Button>
+              </div>
+
+              <div className="space-y-2">
+                {(editForm.items || []).map((item, idx) => (
+                  <div
+                    key={`edit-item-${idx}`}
+                    className="flex flex-wrap sm:flex-nowrap items-center gap-2 p-2.5 rounded-lg bg-white/[0.03] border border-white/10"
+                  >
+                    <ProductThumb src={item.product_image} alt={item.product_title} />
+
+                    <Input
+                      value={item.product_title}
+                      onChange={(e) => handleEditItemField(idx, "product_title", e.target.value)}
+                      placeholder="Product name"
+                      className="flex-1 min-w-[130px] h-9 bg-white/5 border-white/10 text-white text-sm"
+                    />
+
+                    <div className="relative w-24 shrink-0">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400">
+                        {currencySymbol}
+                      </span>
                       <Input
-                        value={editForm.custom_details?.[col.id] || ""}
-                        onChange={(e) =>
-                          setEditForm((prev) => ({
-                            ...prev,
-                            custom_details: {
-                              ...(prev.custom_details || {}),
-                              [col.id]: e.target.value,
-                            },
-                          }))
-                        }
-                        placeholder={`Enter ${col.label}...`}
-                        className="bg-white/5 border-white/10 text-white placeholder:text-slate-500"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={item.unit_price}
+                        onChange={(e) => handleEditItemField(idx, "unit_price", e.target.value)}
+                        title="Unit Price"
+                        className="h-9 pl-6 pr-2 bg-white/5 border-white/10 text-white text-sm"
                       />
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
 
-            <Button
-              type="button"
-              onClick={handleEditSave}
-              disabled={isSavingEdit}
-              className="w-full bg-teal-500 hover:bg-teal-600 text-slate-950 font-semibold mt-2 disabled:opacity-60"
-            >
-              <Save className="w-4 h-4 mr-2" />
-              {isSavingEdit ? "Saving..." : "Save Changes"}
-            </Button>
+                    <div className="flex items-center rounded-md border border-white/10 bg-white/5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleEditItemQtyStep(idx, -1)}
+                        className="h-9 w-7 flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 rounded-l-md"
+                        title="Decrease quantity"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <input
+                        type="number"
+                        min="1"
+                        value={item.quantity}
+                        onChange={(e) => handleEditItemField(idx, "quantity", e.target.value)}
+                        className="w-10 h-9 bg-transparent text-center text-sm font-mono text-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleEditItemQtyStep(idx, 1)}
+                        className="h-9 w-7 flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 rounded-r-md"
+                        title="Increase quantity"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveEditItem(idx)}
+                      disabled={(editForm.items || []).length <= 1}
+                      title="Remove item"
+                      className="p-2 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-500/10 disabled:opacity-30 disabled:pointer-events-none shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Auto-Calculated Read-Only Summary */}
+            {(() => {
+              const editSub = computeItemsSubtotal(editForm.items);
+              const parsedDel = parseFloat(editForm.delivery_charge);
+              const editDel = Number.isFinite(parsedDel) && parsedDel >= 0 ? parsedDel : 0;
+              const editGrand = Math.round((editSub + editDel) * 100) / 100;
+              return (
+                <div className="rounded-lg bg-white/[0.03] border border-white/10 p-3 space-y-1.5">
+                  <div className="text-xs text-slate-400">
+                    Subtotal:{" "}
+                    <span className="text-slate-200 font-medium">
+                      {formatMoney(editSub, currencySymbol)}
+                    </span>
+                    {"  +  "}
+                    Delivery:{" "}
+                    <span className="text-slate-200 font-medium">
+                      {formatMoney(editDel, currencySymbol)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-white/10">
+                    <span className="text-sm font-semibold text-white">Grand Total</span>
+                    <span className="text-base font-bold text-teal-400">
+                      {formatMoney(editGrand, currencySymbol)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isSavingEdit}
+                onClick={() => setEditOrder(null)}
+                className="border-slate-700 text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={handleEditSave}
+                disabled={isSavingEdit}
+                className="bg-teal-500 hover:bg-teal-600 text-slate-950 font-semibold disabled:opacity-60"
+              >
+                <Save className="w-4 h-4 mr-2" />
+                {isSavingEdit ? "Saving..." : "Save Order"}
+              </Button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>
