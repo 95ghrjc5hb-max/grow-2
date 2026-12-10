@@ -98,6 +98,23 @@ export const outboundQueue = new Queue('outbound-messages', {
 });
 
 /**
+ * Abandoned Cart Auto Follow-up Queue
+ * কাস্টমার কার্টে প্রোডাক্ট রেখে চলে গেলে নির্ধারিত সময় পর (Meta 24h উইন্ডোর ভেতরে) ১ বার রিমাইন্ডার পাঠায়
+ */
+export const abandonedCartQueue = new Queue('abandoned-cart-followups', {
+  connection: redisConnection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: {
+      type: 'exponential',
+      delay: 5000,
+    },
+    removeOnComplete: { count: 500 },
+    removeOnFail: { count: 1000 },
+  },
+});
+
+/**
  * Graceful Shutdown Helper
  */
 export async function closeRedisConnections() {
@@ -106,6 +123,9 @@ export async function closeRedisConnections() {
   } catch (e) {}
   try {
     await outboundQueue.close();
+  } catch (e) {}
+  try {
+    await abandonedCartQueue.close();
   } catch (e) {}
   try {
     await redisConnection.quit();

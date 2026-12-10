@@ -55,10 +55,13 @@ function normalizeField(field) {
 }
 
 export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) {
-  const [form, setForm] = useState({
+const [form, setForm] = useState({
     support_contact: '',
     system_prompt: '',
     bot_language: 'auto',
+    vip_memory_enabled: true,
+    abandoned_cart_enabled: false,
+    abandoned_cart_delay_minutes: 120,
   });
 
   const [selectedFields, setSelectedFields] = useState([]);
@@ -84,11 +87,14 @@ export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) 
 
   // Load existing configuration and fields from database when modal opens
   useEffect(() => {
-    if (isOpen && configForm) {
+   if (isOpen && configForm) {
       setForm({
         support_contact: configForm.support_contact || '',
         system_prompt: configForm.system_prompt || '',
         bot_language: configForm.bot_language || 'auto',
+        vip_memory_enabled: configForm.vip_memory_enabled !== false,
+        abandoned_cart_enabled: Boolean(configForm.abandoned_cart_enabled),
+        abandoned_cart_delay_minutes: Number(configForm.abandoned_cart_delay_minutes) || 120,
       });
 
       if (Array.isArray(configForm.order_capture_fields) && configForm.order_capture_fields.length > 0) {
@@ -286,12 +292,16 @@ export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) 
     setSaveError('');
     setIsSaving(true);
     try {
-      await onSave({
+     await onSave({
         support_contact: form.support_contact,
         system_prompt: form.system_prompt,
         bot_language: form.bot_language || 'auto',
+        currency_symbol: configForm?.currency_symbol || '$',
         order_capture_fields: selectedFields.map(normalizeField),
         delivery_rules: deliveryRules,
+        vip_memory_enabled: Boolean(form.vip_memory_enabled),
+        abandoned_cart_enabled: Boolean(form.abandoned_cart_enabled),
+        abandoned_cart_delay_minutes: Number(form.abandoned_cart_delay_minutes) || 120,
       });
       onClose();
     } catch (err) {
@@ -688,6 +698,99 @@ export default function BotConfigModal({ isOpen, onClose, configForm, onSave }) 
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Smart Sales Automations (VIP 1-Tap Checkout + Abandoned Cart Follow-up) */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-4 space-y-3 mt-4">
+            <div>
+              <h3 className="text-sm font-medium text-slate-200">Smart Sales Automations</h3>
+              <p className="text-xs text-slate-400">
+                Boost conversion automatically for returning shoppers and unfinished carts.
+              </p>
+            </div>
+
+            {/* VIP 1-Tap Checkout Toggle */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2.5">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">
+                  VIP 1-Tap Checkout (Returning Customer Memory)
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Auto-loads returning customers&apos; saved name, phone &amp; address so they can confirm in 1 reply.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={form.vip_memory_enabled}
+                onClick={() => setForm({ ...form, vip_memory_enabled: !form.vip_memory_enabled })}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+                  form.vip_memory_enabled ? 'bg-teal-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform mt-0.5 ${
+                    form.vip_memory_enabled ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Abandoned Cart Auto Follow-up Toggle + Delay */}
+            <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">
+                    Abandoned Cart Auto Follow-up
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Sends 1 polite reminder inside Meta&apos;s 24h window if a customer leaves items in cart. Auto-cancels on reply or order.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={form.abandoned_cart_enabled}
+                  onClick={() =>
+                    setForm({ ...form, abandoned_cart_enabled: !form.abandoned_cart_enabled })
+                  }
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+                    form.abandoned_cart_enabled ? 'bg-teal-500' : 'bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform mt-0.5 ${
+                      form.abandoned_cart_enabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {form.abandoned_cart_enabled && (
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                  <label className="text-[11px] text-slate-300 font-medium">
+                    Send reminder after inactivity:
+                  </label>
+                  <select
+                    value={form.abandoned_cart_delay_minutes}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        abandoned_cart_delay_minutes: Number(e.target.value) || 120,
+                      })
+                    }
+                    className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-white focus:outline-none focus:border-teal-500"
+                  >
+                    <option value={30}>30 minutes</option>
+                    <option value={60}>1 hour</option>
+                    <option value={120}>2 hours (Recommended)</option>
+                    <option value={240}>4 hours</option>
+                    <option value={360}>6 hours</option>
+                    <option value={720}>12 hours</option>
+                  </select>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Save Error (keeps modal open if save fails) */}

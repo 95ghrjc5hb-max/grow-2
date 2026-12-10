@@ -2,7 +2,11 @@ import { Worker } from 'bullmq';
 import crypto from 'node:crypto';
 import { supabase } from '../config/supabase.js';
 import { decryptToken } from '../utils/tokenCrypto.js';
-import { enqueueOutboundMessage } from '../services/queueService.js';
+import {
+  enqueueOutboundMessage,
+  scheduleAbandonedCartFollowup,
+  cancelAbandonedCartFollowup,
+} from '../services/queueService.js';
 import { handleCustomerMessage, transcribeAudioWithGroq } from '../services/aiAgentService.js';
 import { checkAndIncrementMetaUsage } from '../services/usageService.js';
 import { getNotificationSettings } from '../services/settingsService.js';
@@ -435,6 +439,8 @@ export const inboundWorker = new Worker(
         throw new Error('Failed to get or create conversation');
       }
 
+     const customerMsgNowIso = new Date().toISOString();
+
       // 5. Save Incoming Customer Message Immediately (with reply_to_message_id for Swipe-to-Reply)
       const savedCustomerMsg = await insertMessageSafe({
         conversation_id: conv.id,
@@ -447,8 +453,22 @@ export const inboundWorker = new Worker(
         media_url: mediaUrl,
         media_type: mediaType,
         status: 'received',
-        created_at: new Date().toISOString(),
+        created_at: customerMsgNowIso,
       });
+
+      // Cancel any pending abandoned-cart reminder & refresh Meta 24h window anchor
+      await cancelAbandonedCartFollowup(orgId, conv.id);
+      try {
+        await supabase
+          .from('conversations')
+          .update({
+            last_customer_message_at: customerMsgNowIso,
+            abandoned_followup_sent_at: null,
+          })
+          .eq('id', conv.id);
+      } catch (winErr) {
+        console.warn('[ABANDONED CART TIMESTAMP WARN]:', winErr.message);
+      }
 
       // 6. Fetch full bot_configs ONCE (used for pause guard, transcription, and Agent Layer 2)
       const { data: botConfig } = await supabase
@@ -613,7 +633,7 @@ export const inboundWorker = new Worker(
         );
       }
 
-      // 11. Persist Updated Agent State (Draft Cart / Suggested Products / Reset after Commit)
+// 11. Persist Updated Agent State (Draft Cart / Suggested Products / Reset after Commit)
       if (aiResponse?.stateDirty && aiResponse.updatedState && typeof aiResponse.updatedState === 'object') {
         try {
           conv.draft_order = aiResponse.updatedState;
@@ -627,6 +647,32 @@ export const inboundWorker = new Worker(
         } catch (stateErr) {
           console.warn('[AGENT STATE SAVE WARN]:', stateErr.message);
         }
+      }
+
+      // 11B. Schedule or Cancel Abandoned Cart Auto Follow-up (Meta platforms only, strictly inside 24h window)
+      const latestAgentState = aiResponse?.updatedState || rawConvDraft;
+      const latestStage = String(latestAgentState?.stage || '').toUpperCase();
+      const hasAbandonedCartItems =
+        Array.isArray(latestAgentState?.items) &&
+        latestAgentState.items.length > 0 &&
+        (latestStage === 'COLLECTING' || latestStage === 'AWAITING_CONFIRMATION');
+
+      if (
+        botConfig?.abandoned_cart_enabled === true &&
+        !aiResponse?.committedOrder &&
+        !aiResponse?.handover &&
+        hasAbandonedCartItems
+      ) {
+        await scheduleAbandonedCartFollowup({
+          orgId,
+          conversationId: conv.id,
+          platform,
+          integrationId,
+          senderId,
+          delayMinutes: botConfig.abandoned_cart_delay_minutes || 120,
+        });
+      } else {
+        await cancelAbandonedCartFollowup(orgId, conv.id);
       }
 
       // 12. Post-Commit Side Effects (Shopify Sync + Slack/Discord Order Alerts)

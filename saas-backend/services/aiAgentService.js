@@ -12,6 +12,7 @@ import {
   normalizeAgentState,
   extractActiveFieldsConfig,
   extractProductImageUrls,
+  loadReturningCustomerProfile,
 } from './agentTools.js';
 
 const MAX_TOOL_STEPS = 4;
@@ -32,7 +33,8 @@ You are an intelligent, empathetic, human-like e-commerce sales manager. You dec
    - Pending order modification vs. new order:
      * If [RECENT_PENDING_ORDER] exists AND the customer asks to edit/remove/add items or change details on that order, call "update_cart" with mode="update_pending". All unchanged items and previously given fields are preserved automatically by the server.
      * If the customer wants a separate brand-new order, call "update_cart" with mode="create_new".
-   - Order status inquiry: call "get_order_status". If it returns PHONE_REQUIRED, politely ask the customer for the phone number they used to order.
+ - Order status inquiry: call "get_order_status". If it returns PHONE_REQUIRED, politely ask the customer for the phone number they used to order.
+   - VIP 1-Tap Checkout: when "update_cart" returns vip_profile_autofilled=true, warmly mention that you loaded their saved delivery details from their previous order, show the full summary + saved details, and ask them to reply YES to confirm right away (or tell you if they want to change any detail).
 
 3. PRICING, CONFIRMATION & ZERO PHANTOM ORDERS:
    - NEVER invent, guess, or alter prices, stock, or delivery fees. Always trust exact numbers returned by tools.
@@ -246,9 +248,11 @@ function buildLayer3DynamicContext({
   fieldsConfig,
   botConfig,
   activePendingOrder,
+  returningCustomerProfile = null,
   repliedToMessage,
   visionMatchContext,
 }) {
+
   const currency = botConfig?.currency_symbol || '$';
 
   // Map custom_details internal IDs -> human labels so internal IDs never appear in prompt
@@ -335,6 +339,16 @@ ${state.stage === 'IDLE' && state.items.length === 0 && compactState.last_sugges
 
     dynamicBlock += `\n\n[RECENT_PENDING_ORDER — ALREADY PLACED (modifiable ONLY if customer asks to change it)]
 ${JSON.stringify(compactPending)}`;
+  }
+
+ if (returningCustomerProfile && !state.vip_profile_applied) {
+    const vipDisplay = {};
+    if (returningCustomerProfile.customer_name) vipDisplay.name = returningCustomerProfile.customer_name;
+    if (returningCustomerProfile.phone_number) vipDisplay.phone = returningCustomerProfile.phone_number;
+    if (returningCustomerProfile.delivery_address) vipDisplay.address = returningCustomerProfile.delivery_address;
+
+    dynamicBlock += `\n\n[RETURNING_VIP_PROFILE — Returning customer (${returningCustomerProfile.past_order_count} prior order(s)); update_cart auto-fills these saved details for 1-tap checkout]
+${JSON.stringify(vipDisplay)}`;
   }
 
   if (repliedToMessage && (repliedToMessage.content || repliedToMessage.image_url)) {
@@ -431,6 +445,17 @@ export const handleCustomerMessage = async ({
       state.grand_total = Math.round((state.subtotal + (state.delivery_fee || 0)) * 100) / 100;
     }
 
+    let returningCustomerProfile = null;
+    if (botConfig?.vip_memory_enabled !== false) {
+      returningCustomerProfile = await loadReturningCustomerProfile({
+        orgId,
+        conversationId,
+        platform,
+        senderId,
+        lastOrderId: state.last_order_id,
+      });
+    }
+
     const turnTracker = {
       initialStage: state.stage,
       cartMutatedThisTurn: false,
@@ -505,11 +530,12 @@ ${matchesSummary}`;
 
     // ─── BUILD 3-LAYER PROMPT-CACHE-OPTIMIZED MESSAGES ───
     const layer2Tenant = buildLayer2TenantBlock(botConfig, fieldsConfig);
-    const layer3Dynamic = buildLayer3DynamicContext({
+   const layer3Dynamic = buildLayer3DynamicContext({
       state,
       fieldsConfig,
       botConfig,
       activePendingOrder,
+      returningCustomerProfile,
       repliedToMessage,
       visionMatchContext,
     });
@@ -550,7 +576,7 @@ ${matchesSummary}`;
 
     // ─── BOUNDED AUTONOMOUS AGENT LOOP (MAX_TOOL_STEPS = 4) ───
     let finalReply = '';
-    const toolCtx = {
+  const toolCtx = {
       orgId,
       conversationId,
       platform,
@@ -560,6 +586,7 @@ ${matchesSummary}`;
       storeProducts,
       state,
       activePendingOrder,
+      returningCustomerProfile,
       turnTracker,
     };
 
@@ -669,6 +696,65 @@ ${matchesSummary}`;
       image_urls: [],
     };
   }
+};
+
+export const generateAbandonedCartMessage = async ({
+  items = [],
+  stage = 'COLLECTING',
+  subtotal = 0,
+  deliveryFee = 0,
+  grandTotal = 0,
+  currency = '$',
+  recentHistory = [],
+  botLanguage = 'auto',
+}) => {
+  const itemSummary = items
+    .map((it) => `${it.quantity || 1}x ${it.product_title}`)
+    .join(', ');
+
+  const selectedLang = LANGUAGES.find((l) => l.code === (botLanguage || 'auto'));
+  const langRule =
+    !selectedLang || selectedLang.code === 'auto'
+      ? 'Mirror the exact language and script used in the recent customer messages below (default to natural English if unclear).'
+      : `Reply ONLY in ${selectedLang.name} (${selectedLang.native}).`;
+
+  const historySnippet = (recentHistory || [])
+    .map((m) => `${m.sender === 'customer' ? 'Customer' : 'Store'}: ${String(m.content || '').slice(0, 140)}`)
+    .join('\n');
+
+  const systemPrompt = `You are a friendly e-commerce store assistant sending a single polite follow-up reminder to a customer who left items in their cart.
+${langRule}
+Rules:
+- Keep it short (2-3 warm, natural sentences max). Never sound pushy or robotic.
+- Mention their exact saved cart item(s): ${itemSummary}.
+- ${stage === 'AWAITING_CONFIRMATION' ? `Their order summary is ready (Total: ${currency}${grandTotal || subtotal + deliveryFee}). Let them know they can just reply YES to confirm or ask any question.` : 'Gently ask if they would like to finish placing their order or need any help.'}
+- NEVER mention internal system terms, URLs, or JSON.`;
+
+  try {
+    const resp = await executeAgentWaterfall({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        {
+          role: 'user',
+          content: historySnippet
+            ? `Recent conversation:\n${historySnippet}\n\nWrite the short follow-up reminder now.`
+            : 'Write the short follow-up reminder now.',
+        },
+      ],
+      tools: null,
+      toolChoice: 'none',
+      isVision: false,
+    });
+
+    const raw = String(resp?.content || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .trim();
+    if (raw) return raw;
+  } catch (err) {
+    console.warn('[aiAgentService] generateAbandonedCartMessage fallback:', err.message);
+  }
+
+  return `Hi! You still have ${itemSummary} waiting in your cart. Let us know if you'd like to complete your order or need any help!`;
 };
 
 export { transcribeAudioWithGroq } from './groqProvider.js';

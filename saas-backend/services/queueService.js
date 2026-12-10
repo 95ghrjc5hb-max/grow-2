@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { inboundQueue, outboundQueue } from '../config/queue.js';
+import { inboundQueue, outboundQueue, abandonedCartQueue } from '../config/queue.js';
 
 const VALID_PLATFORMS = ['whatsapp', 'messenger', 'instagram'];
 
@@ -178,5 +178,66 @@ export const enqueueOutboundMessage = async ({
   );
 
   console.log(`[QUEUE ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Recipient: ${recipientId}`);
+  return job;
+};
+
+
+/**
+ * Cancel any pending abandoned-cart reminder for this conversation
+ */
+export const cancelAbandonedCartFollowup = async (orgId, conversationId) => {
+  if (!orgId || !conversationId) return;
+  const jobId = `abcart-${sanitizeJobIdPart(orgId)}-${sanitizeJobIdPart(conversationId)}`;
+  try {
+    const existing = await abandonedCartQueue.getJob(jobId);
+    if (existing) {
+      await existing.remove();
+    }
+  } catch (err) {
+    console.warn(`[ABANDONED CART CANCEL WARN] ${jobId}: ${err.message}`);
+  }
+};
+
+/**
+ * Schedule (or reschedule) a single abandoned-cart follow-up reminder.
+ * Clamped strictly inside Meta's 24-hour customer service window (1 min to 20 hours).
+ */
+export const scheduleAbandonedCartFollowup = async ({
+  orgId,
+  conversationId,
+  platform,
+  integrationId,
+  senderId,
+  delayMinutes = 120,
+}) => {
+  if (!orgId || !conversationId || !platform || !integrationId || !senderId) return null;
+  if (!VALID_PLATFORMS.includes(platform)) return null;
+
+  const safeMinutes = Math.min(Math.max(Number(delayMinutes) || 120, 1), 1200);
+  const delayMs = Math.round(safeMinutes * 60 * 1000);
+  const jobId = `abcart-${sanitizeJobIdPart(orgId)}-${sanitizeJobIdPart(conversationId)}`;
+
+  // Reset timer if an older delayed job exists for this conversation
+  await cancelAbandonedCartFollowup(orgId, conversationId);
+
+  const job = await abandonedCartQueue.add(
+    `abcart-${platform}`,
+    {
+      orgId,
+      conversationId,
+      platform,
+      integrationId,
+      senderId,
+      scheduledAt: new Date().toISOString(),
+    },
+    {
+      jobId,
+      delay: delayMs,
+    }
+  );
+
+  console.log(
+    `[ABANDONED CART SCHEDULED] Job ${job.id} | Platform: ${platform} | Delay: ${safeMinutes}m`
+  );
   return job;
 };

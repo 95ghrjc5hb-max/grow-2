@@ -31,6 +31,7 @@ import { authenticateToken } from './middleware/authMiddleware.js';
 
 import './workers/outboundWorker.js';
 import './workers/inboundWorker.js';
+import './workers/abandonedCartWorker.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

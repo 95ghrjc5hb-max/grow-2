@@ -29,13 +29,16 @@ export default function BotTraining() {
     image_url: "",
   });
 
-  const [configForm, setConfigForm] = useState({
+const [configForm, setConfigForm] = useState({
     support_contact: '',
     system_prompt: '',
     bot_language: 'auto',
     order_capture_fields: [],
     delivery_rules: [],
     currency_symbol: '$',
+    vip_memory_enabled: true,
+    abandoned_cart_enabled: false,
+    abandoned_cart_delay_minutes: 120,
   });
   // 1. Define fetchData OUTSIDE so the whole file can use it
   const fetchData = async () => {
@@ -104,6 +107,9 @@ export default function BotTraining() {
           order_capture_fields: configs[0].order_capture_fields || [],
           delivery_rules: configs[0].delivery_rules || [],
           currency_symbol: configs[0].currency_symbol || '$',
+          vip_memory_enabled: configs[0].vip_memory_enabled !== false,
+          abandoned_cart_enabled: Boolean(configs[0].abandoned_cart_enabled),
+          abandoned_cart_delay_minutes: Number(configs[0].abandoned_cart_delay_minutes) || 120,
         });
       }
 
@@ -275,13 +281,16 @@ const handleSaveProduct = async () => {
 
 const handleSaveConfig = async (formData) => {
     try {
-      const payload = {
+     const payload = {
         support_contact: formData.support_contact,
         system_prompt: formData.system_prompt,
         bot_language: formData.bot_language || 'auto',
         order_capture_fields: formData.order_capture_fields || [],
         delivery_rules: formData.delivery_rules || [],
-        currency_symbol: formData.currency_symbol || '$',
+        currency_symbol: formData.currency_symbol || configForm.currency_symbol || botConfig?.currency_symbol || '$',
+        vip_memory_enabled: formData.vip_memory_enabled !== false,
+        abandoned_cart_enabled: Boolean(formData.abandoned_cart_enabled),
+        abandoned_cart_delay_minutes: Number(formData.abandoned_cart_delay_minutes) || 120,
         org_id: userOrgId,
       };
   
@@ -316,6 +325,7 @@ const handleSaveConfig = async (formData) => {
         description: error.message || "Database error",
         variant: "destructive",
       });
+      throw error;
     }
   };
 

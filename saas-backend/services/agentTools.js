@@ -135,6 +135,11 @@ export const AGENT_TOOL_SCHEMAS = [
             required: ['label', 'value'],
           },
         },
+       use_saved_profile: {
+          type: 'boolean',
+          description:
+            'Defaults to true for returning customers to auto-fill missing details from [RETURNING_VIP_PROFILE]. Set false ONLY if the customer explicitly says they do not want to reuse their previous details.',
+        },
         clear_cart: {
           type: 'boolean',
           description: 'Set true ONLY if the customer explicitly asks to cancel/empty the entire cart.',
@@ -369,9 +374,10 @@ export function normalizeAgentState(rawDraft) {
     delivery_address: cleanString(obj.delivery_address),
     delivery_zone: cleanString(obj.delivery_zone),
     delivery_fee: Math.max(0, parseMoney(obj.delivery_fee, 0)),
-    subtotal: Math.round(items.reduce((s, it) => s + it.line_total, 0) * 100) / 100,
+   subtotal: Math.round(items.reduce((s, it) => s + it.line_total, 0) * 100) / 100,
     grand_total: 0,
     custom_details: parseObjSafe(obj.custom_details),
+    vip_profile_applied: Boolean(obj.vip_profile_applied),
   };
 }
 
@@ -555,6 +561,107 @@ function fingerprintCartItems(items) {
     .join('|');
 }
 
+function isGenericPlaceholderName(name) {
+  const s = String(name || '').trim().toLowerCase();
+  return (
+    !s ||
+    s === 'valued customer' ||
+    s === 'anonymous' ||
+    s.startsWith('shopify visitor') ||
+    s.startsWith('messenger user') ||
+    s.startsWith('instagram user')
+  );
+}
+
+/**
+ * Safely loads a returning customer's saved checkout profile strictly inside the same tenant org_id.
+ * Verified via private conversation_id, prior order tracker, or WhatsApp verified phone number.
+ */
+export async function loadReturningCustomerProfile({
+  orgId,
+  conversationId = null,
+  platform = null,
+  senderId = null,
+  lastOrderId = null,
+}) {
+  if (!orgId) return null;
+
+  try {
+    let rows = [];
+
+    if (conversationId) {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('order_id, customer_name, customer_phone, address, custom_details, status, created_at')
+        .eq('org_id', orgId)
+        .eq('conversation_id', conversationId)
+        .neq('status', 'cancelled')
+        .order('created_at', { ascending: false })
+        .limit(5);
+      if (!error && Array.isArray(data) && data.length > 0) {
+        rows = data;
+      }
+    }
+
+    if (rows.length === 0 && lastOrderId) {
+      const { data } = await supabase
+        .from('orders')
+        .select('order_id, customer_name, customer_phone, address, custom_details, status, created_at')
+        .eq('org_id', orgId)
+        .eq('order_id', lastOrderId)
+        .neq('status', 'cancelled')
+        .limit(1);
+      if (Array.isArray(data) && data.length > 0) {
+        rows = data;
+      }
+    }
+
+    if (rows.length === 0 && platform === 'whatsapp' && senderId) {
+      const digits = normalizeDigits(senderId);
+      if (digits.length >= 6) {
+        const suffix = digits.length >= 9 ? digits.slice(-9) : digits;
+        const { data } = await supabase
+          .from('orders')
+          .select('order_id, customer_name, customer_phone, address, custom_details, status, created_at')
+          .eq('org_id', orgId)
+          .ilike('customer_phone', `%${suffix}%`)
+          .neq('status', 'cancelled')
+          .order('created_at', { ascending: false })
+          .limit(5);
+        if (Array.isArray(data) && data.length > 0) {
+          rows = data.filter((r) => phonesMatch(r.customer_phone, senderId));
+        }
+      }
+    }
+
+    if (rows.length === 0) return null;
+
+    const latest = rows[0];
+    const savedName = cleanString(latest.customer_name);
+    const validName = savedName && !isGenericPlaceholderName(savedName) ? savedName : null;
+    const validPhone = cleanString(latest.customer_phone);
+    const validAddress = cleanString(latest.address);
+    const validCustom = parseObjSafe(latest.custom_details);
+
+    if (!validName && !validPhone && !validAddress && Object.keys(validCustom).length === 0) {
+      return null;
+    }
+
+    return {
+      customer_name: validName,
+      phone_number: validPhone,
+      delivery_address: validAddress,
+      custom_details: validCustom,
+      last_order_id: cleanString(latest.order_id),
+      past_order_count: rows.length,
+    };
+  } catch (err) {
+    console.warn('[agentTools] loadReturningCustomerProfile warning:', err.message);
+    return null;
+  }
+}
+
+
 // ─── 3. MAIN TOOL EXECUTOR ───
 
 export async function executeAgentTool(toolName, args = {}, ctx) {
@@ -568,6 +675,7 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
     storeProducts,
     state,
     activePendingOrder,
+    returningCustomerProfile = null,
     turnTracker,
   } = ctx;
 
@@ -861,10 +969,66 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
           (f) => f.label.toLowerCase() === lowerLabel || f.id.toLowerCase() === lowerLabel
         );
 
-        if (matchedField) {
+      if (matchedField) {
           state.custom_details[matchedField.id] = rawValue;
         }
       }
+    }
+
+    // D2. VIP 1-Tap Checkout Auto-Fill (fills ONLY empty enabled fields from returning customer's verified profile)
+    let vipAutoFilled = false;
+    const vipEnabled = botConfig?.vip_memory_enabled !== false;
+    const shouldTryVip =
+      vipEnabled &&
+      state.mode === 'create_new' &&
+      state.items.length > 0 &&
+      Boolean(returningCustomerProfile) &&
+      args.use_saved_profile !== false &&
+      (!state.vip_profile_applied || args.use_saved_profile === true);
+
+    if (shouldTryVip) {
+      if (
+        fieldsConfig.enabledIds.has('customer_name') &&
+        !state.customer_name &&
+        returningCustomerProfile.customer_name
+      ) {
+        state.customer_name = returningCustomerProfile.customer_name;
+        vipAutoFilled = true;
+      }
+      if (
+        fieldsConfig.enabledIds.has('phone_number') &&
+        !state.phone_number &&
+        returningCustomerProfile.phone_number
+      ) {
+        state.phone_number = returningCustomerProfile.phone_number;
+        vipAutoFilled = true;
+      }
+      if (
+        fieldsConfig.enabledIds.has('delivery_address') &&
+        !state.delivery_address &&
+        returningCustomerProfile.delivery_address
+      ) {
+        state.delivery_address = returningCustomerProfile.delivery_address;
+        vipAutoFilled = true;
+      }
+
+      const vipCustom = parseObjSafe(returningCustomerProfile.custom_details);
+      for (const cf of fieldsConfig.customFields) {
+        const currentVal =
+          state.custom_details?.[cf.id] ??
+          state.custom_details?.[cf.label] ??
+          state.custom_details?.[cf.label.toLowerCase()];
+        if (!cleanString(currentVal)) {
+          const savedVal =
+            vipCustom?.[cf.id] ?? vipCustom?.[cf.label] ?? vipCustom?.[cf.label.toLowerCase()];
+          if (cleanString(savedVal)) {
+            state.custom_details[cf.id] = cleanString(savedVal);
+            vipAutoFilled = true;
+          }
+        }
+      }
+
+      state.vip_profile_applied = true;
     }
 
     const prevGrandTotal = state.grand_total;
@@ -884,10 +1048,9 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       // Lock commit_order for the remainder of this turn so customer MUST see and confirm the updated summary first
       turnTracker.cartMutatedThisTurn = true;
     }
-
     turnTracker.stateDirty = true;
 
-const customDetailsForDisplay = {};
+    const customDetailsForDisplay = {};
     for (const f of fieldsConfig.customFields) {
       const cfVal =
         state.custom_details?.[f.id] ??
@@ -903,6 +1066,7 @@ const customDetailsForDisplay = {};
       stage: state.stage,
       mode: state.mode,
       target_order_id: state.target_order_id,
+      vip_profile_autofilled: vipAutoFilled,
       items: state.items.map((it) => ({
         product_id: it.product_id,
         name: it.product_title,
@@ -928,7 +1092,9 @@ const customDetailsForDisplay = {};
           ? 'Cart is empty. Ask which product the customer wants.'
           : missingRequiredLabels.length > 0
             ? `Ask customer politely ONLY for these missing details (using plain human words): ${missingRequiredLabels.join(', ')}.`
-            : 'All details complete. Present the exact itemized summary above with Delivery Fee and Grand Total, and ask the customer to explicitly confirm (YES/Confirm). Do NOT call commit_order yet.',
+            : vipAutoFilled
+              ? 'Returning VIP customer details were auto-loaded from their previous order! Present the complete itemized summary WITH their saved name/phone/address, Delivery Fee, and Grand Total, and invite them to reply YES to confirm in 1 tap (or let you know if any detail changed). Do NOT call commit_order yet.'
+              : 'All details complete. Present the exact itemized summary above with Delivery Fee and Grand Total, and ask the customer to explicitly confirm (YES/Confirm). Do NOT call commit_order yet.',
     };
   }
 
@@ -1312,4 +1478,5 @@ function resetStateAfterCommit(state, committedOrderId) {
   state.subtotal = 0;
   state.grand_total = 0;
   state.custom_details = {};
+  state.vip_profile_applied = false;
 }
