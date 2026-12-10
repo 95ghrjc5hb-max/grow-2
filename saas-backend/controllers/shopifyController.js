@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
 import { redisConnection } from '../config/queue.js';
-import { handleCustomerMessage } from '../services/aiAgentService.js';
+import { handleCustomerMessage, transcribeAudioWithGroq } from '../services/aiAgentService.js';
 import { generateEmbedding, buildProductEmbeddingText } from '../services/ragService.js';
 import { checkAndIncrementShopifyUsage } from '../services/usageService.js';
 import * as shopifyService from '../services/shopifyService.js';
@@ -597,7 +597,7 @@ export const handleStorefrontChat = async (req, res) => {
 
     const { data: integ } = await supabase
       .from('integrations')
-      .select('org_id, status, is_connected')
+      .select('id, org_id, status, is_connected, access_token, page_id, credentials')
       .eq('platform', 'shopify')
       .eq('page_id', cleanShop)
       .maybeSingle();
@@ -622,13 +622,13 @@ export const handleStorefrontChat = async (req, res) => {
       });
     }
 
-    // Unified Inbox Integration (Sync Visitor & Conversation)
+    // Unified Inbox Integration (Sync Visitor & Conversation with draft_order state)
     const visitorId = String(session_id || req.ip || `shopify_guest_${Date.now()}`).slice(0, 128);
     const displayName = String(customer_name || `Shopify Visitor (${visitorId.slice(-4)})`).slice(0, 100);
 
     const { data: existingConv } = await supabase
       .from('conversations')
-      .select('id, ai_active')
+      .select('id, ai_active, draft_order, customer_name')
       .eq('org_id', targetOrgId)
       .eq('customer_identifier', visitorId)
       .eq('channel', 'shopify')
@@ -646,10 +646,11 @@ export const handleStorefrontChat = async (req, res) => {
           channel: 'shopify',
           last_message: cleanMessage || 'Attachment',
           status: 'open',
+          ai_active: true,
           message_count: 0,
           updated_at: new Date().toISOString()
         })
-        .select('id, ai_active')
+        .select('id, ai_active, draft_order, customer_name')
         .single();
 
       if (convErr) {
@@ -658,18 +659,55 @@ export const handleStorefrontChat = async (req, res) => {
       conv = newConv;
     }
 
+    let effectiveMessage = cleanMessage;
+
+    let savedCustomerMsg = null;
     if (conv?.id) {
-      await supabase.from('messages').insert({
-        conversation_id: conv.id,
-        org_id: targetOrgId,
-        sender: 'customer',
-        content: cleanMessage,
-        image_url: image || null,
-        created_at: new Date().toISOString()
-      });
+      const { data: insertedMsg } = await supabase
+        .from('messages')
+        .insert({
+          conversation_id: conv.id,
+          org_id: targetOrgId,
+          sender: 'customer',
+          content: effectiveMessage || (audio ? '[Voice message]' : '[Image]'),
+          image_url: image || null,
+          created_at: new Date().toISOString()
+        })
+        .select('id')
+        .single();
+      savedCustomerMsg = insertedMsg || null;
     }
 
-    if (conv && conv.ai_active === false) {
+    const { data: botConfig } = await supabase
+      .from('bot_configs')
+      .select('*')
+      .eq('org_id', targetOrgId)
+      .limit(1)
+      .maybeSingle();
+
+    const botLanguage = botConfig?.bot_language || 'auto';
+
+    if (audio && !effectiveMessage) {
+      try {
+        const transcribed = await transcribeAudioWithGroq(
+          audio,
+          botLanguage === 'auto' ? null : botLanguage
+        );
+        if (transcribed && transcribed.trim()) {
+          effectiveMessage = transcribed.trim();
+          if (savedCustomerMsg?.id) {
+            await supabase
+              .from('messages')
+              .update({ content: effectiveMessage })
+              .eq('id', savedCustomerMsg.id);
+          }
+        }
+      } catch (audioErr) {
+        console.warn('[shopifyController] Audio transcribe warning:', audioErr.message);
+      }
+    }
+
+    if ((botConfig && botConfig.is_active === false) || (conv && conv.ai_active === false)) {
       return res.status(200).json({
         conversation_id: conv?.id || null,
         success: true,
@@ -678,34 +716,138 @@ export const handleStorefrontChat = async (req, res) => {
       });
     }
 
-    let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-10) : [];
+    // Load store catalog so update_cart & send_product_images can verify prices & photos from DB
+    const { data: products } = await supabase
+      .from('products')
+      .select('*')
+      .eq('org_id', targetOrgId);
+
+    let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-8) : [];
     if (finalHistory.length === 0 && conv?.id) {
-      const { data: dbHistory } = await supabase
+      let histQuery = supabase
         .from('messages')
         .select('sender, content')
         .eq('conversation_id', conv.id)
-        .eq('org_id', targetOrgId)
+        .eq('org_id', targetOrgId);
+      if (savedCustomerMsg?.id) {
+        histQuery = histQuery.neq('id', savedCustomerMsg.id);
+      }
+      const { data: dbHistory } = await histQuery
         .order('created_at', { ascending: false })
-        .limit(10);
+        .limit(8);
 
       finalHistory = (dbHistory || []).reverse().map((m) => ({
         direction: m.sender === 'customer' ? 'incoming' : 'outgoing',
         message: m.content
       }));
+    } else if (finalHistory.length > 0 && effectiveMessage) {
+      const lastHist = finalHistory[finalHistory.length - 1];
+      const isUserTurn =
+        lastHist?.role === 'user' ||
+        lastHist?.direction === 'incoming' ||
+        lastHist?.sender === 'customer';
+      const lastText = String(lastHist?.content || lastHist?.message || '').trim();
+      if (isUserTurn && lastText === effectiveMessage) {
+        finalHistory = finalHistory.slice(0, -1);
+      }
+    }
+
+    // Load active agent state & modifiable pending order
+    const rawConvDraft =
+      conv?.draft_order && typeof conv.draft_order === 'object' && !Array.isArray(conv.draft_order)
+        ? conv.draft_order
+        : {};
+    const lastOrderId =
+      typeof (rawConvDraft.last_order_id || rawConvDraft._last_order_id) === 'string' &&
+      String(rawConvDraft.last_order_id || rawConvDraft._last_order_id).trim()
+        ? String(rawConvDraft.last_order_id || rawConvDraft._last_order_id).trim()
+        : null;
+
+    let activePendingOrder = null;
+    if (lastOrderId) {
+      const { data: pendingRow } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('org_id', targetOrgId)
+        .eq('order_id', lastOrderId)
+        .eq('status', 'pending')
+        .maybeSingle();
+      if (pendingRow) activePendingOrder = pendingRow;
+    } else if (conv?.id) {
+      const { data: convPendingRow, error: convPendingErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('org_id', targetOrgId)
+        .eq('conversation_id', conv.id)
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (!convPendingErr && convPendingRow) activePendingOrder = convPendingRow;
     }
 
     const aiResponse = await handleCustomerMessage({
-      customerMessage: cleanMessage,
+      customerMessage: effectiveMessage,
       orgId: targetOrgId,
+      conversationId: conv?.id || null,
+      platform: 'shopify',
+      senderId: visitorId,
+      customerName: conv?.customer_name || displayName,
+      storeProducts: products || [],
       conversationHistory: finalHistory,
       imageUrl: image || null,
-      audioUrl: audio || null
+      draftOrder: rawConvDraft,
+      activePendingOrder,
+      botConfig: botConfig || null
     });
+
+    // Persist updated Stateful Hybrid Agent state
+    if (conv?.id && aiResponse?.stateDirty && aiResponse.updatedState && typeof aiResponse.updatedState === 'object') {
+      await supabase
+        .from('conversations')
+        .update({
+          draft_order: aiResponse.updatedState,
+          draft_updated_at: aiResponse.committedOrder ? null : new Date().toISOString()
+        })
+        .eq('id', conv.id)
+        .eq('org_id', targetOrgId);
+    }
+
+    // Sync newly committed storefront order to Shopify Admin
+    if (aiResponse?.committedOrder?.action === 'created') {
+      try {
+        const committed = aiResponse.committedOrder;
+        const validToken = await shopifyService.getValidShopifyAccessToken(integ);
+        if (validToken) {
+          await shopifyService.createShopifyOrder(cleanShop, validToken, {
+            customer_name: committed.customer_name,
+            phone_number: committed.customer_phone,
+            delivery_address: committed.address,
+            product_title: committed.products,
+            product_quantity: committed.quantity,
+            items: committed.items,
+            order_id: committed.order_id,
+            delivery_charge: committed.delivery_fee,
+            delivery_fee: committed.delivery_fee,
+            subtotal: committed.subtotal,
+            totalPrice: committed.grand_total,
+            currency: committed.currency
+          });
+        }
+      } catch (shopifySyncErr) {
+        console.warn('[shopifyController] Storefront order Shopify sync warning:', shopifySyncErr.message);
+      }
+    }
 
     const replyText =
       typeof aiResponse === 'string'
         ? aiResponse
         : aiResponse?.reply || 'Hello! How can I assist you today?';
+
+    const imagesToSend = Array.isArray(aiResponse?.imagesToSend)
+      ? aiResponse.imagesToSend.filter((u) => typeof u === 'string' && u.startsWith('http')).slice(0, 6)
+      : [];
+    const primaryImage = imagesToSend[0] || null;
 
     if (conv?.id && replyText) {
       await supabase.from('messages').insert({
@@ -713,6 +855,7 @@ export const handleStorefrontChat = async (req, res) => {
         org_id: targetOrgId,
         sender: 'bot',
         content: replyText,
+        image_url: primaryImage,
         created_at: new Date().toISOString()
       });
 
@@ -730,8 +873,11 @@ export const handleStorefrontChat = async (req, res) => {
       success: true,
       reply: replyText,
       conversation_id: conv?.id || null,
-      orderData: aiResponse?.orderData || null,
-      imageUrl: aiResponse?.imageUrl || null,
+      orderData: aiResponse?.committedOrder || null,
+      committedOrder: aiResponse?.committedOrder || null,
+      imageUrl: primaryImage,
+      image_url: primaryImage,
+      imageUrls: imagesToSend,
       handover: Boolean(aiResponse?.handover)
     });
   } catch (error) {

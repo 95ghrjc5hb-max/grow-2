@@ -201,6 +201,7 @@ export const handleMetaWebhook = async (req, res) => {
 
           for (const msg of messages) {
             const platformMessageId = msg.id || null;
+            const replyToMessageId = msg.context?.id || null;
             if (await checkAndMarkProcessed(platformMessageId)) continue;
 
             const senderId = msg.from;
@@ -266,6 +267,7 @@ export const handleMetaWebhook = async (req, res) => {
                 audioUrl,
                 audioMediaId,
                 platformMessageId,
+                replyToMessageId,
                 rawEvent: { entryId: entry.id, field: change.field }
               });
             } catch (e) {
@@ -297,7 +299,8 @@ export const handleMetaWebhook = async (req, res) => {
           if (evt.message?.is_echo) continue;
           if (!evt.message && !evt.postback) continue;
 
-          const platformMessageId = evt.message?.mid || evt.postback?.mid || null;
+         const platformMessageId = evt.message?.mid || evt.postback?.mid || null;
+          const replyToMessageId = evt.message?.reply_to?.mid || null;
           if (platformMessageId && (await checkAndMarkProcessed(platformMessageId))) continue;
 
           const senderId = evt.sender?.id;
@@ -362,6 +365,7 @@ export const handleMetaWebhook = async (req, res) => {
               audioUrl,
               audioMediaId: null,
               platformMessageId,
+              replyToMessageId,
               rawEvent: { entryId }
             });
           } catch (e) {

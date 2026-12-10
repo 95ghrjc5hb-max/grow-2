@@ -66,6 +66,7 @@ export const enqueueInboundEvent = async ({
   audioUrl = null,
   audioMediaId = null,
   platformMessageId = null,
+  replyToMessageId = null,
   rawEvent = null,
 }) => {
   if (!platform || !orgId || !integrationId || !senderId) {
@@ -97,6 +98,7 @@ export const enqueueInboundEvent = async ({
       audioUrl,
       audioMediaId,
       platformMessageId,
+      replyToMessageId,
       rawEvent: sanitizeRawEvent(rawEvent),
       receivedAt: new Date().toISOString(),
     },
