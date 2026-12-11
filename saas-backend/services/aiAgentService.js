@@ -424,6 +424,9 @@ export const handleCustomerMessage = async ({
   activePendingOrder = null,
   repliedToMessage = null,
   botConfig: preloadedBotConfig = null,
+  sandboxMode = false,
+  sandboxOrders = [],
+  mockVipProfile = null,
 }) => {
   try {
     if (!orgId) throw new Error('Tenant orgId is required for security isolation.');
@@ -445,15 +448,17 @@ export const handleCustomerMessage = async ({
       state.grand_total = Math.round((state.subtotal + (state.delivery_fee || 0)) * 100) / 100;
     }
 
-    let returningCustomerProfile = null;
+  let returningCustomerProfile = null;
     if (botConfig?.vip_memory_enabled !== false) {
-      returningCustomerProfile = await loadReturningCustomerProfile({
-        orgId,
-        conversationId,
-        platform,
-        senderId,
-        lastOrderId: state.last_order_id,
-      });
+      returningCustomerProfile = sandboxMode
+        ? mockVipProfile || null
+        : await loadReturningCustomerProfile({
+            orgId,
+            conversationId,
+            platform,
+            senderId,
+            lastOrderId: state.last_order_id,
+          });
     }
 
     const turnTracker = {
@@ -576,7 +581,7 @@ ${matchesSummary}`;
 
     // ─── BOUNDED AUTONOMOUS AGENT LOOP (MAX_TOOL_STEPS = 4) ───
     let finalReply = '';
-  const toolCtx = {
+    const toolCtx = {
       orgId,
       conversationId,
       platform,
@@ -587,9 +592,11 @@ ${matchesSummary}`;
       state,
       activePendingOrder,
       returningCustomerProfile,
+      sandboxMode: Boolean(sandboxMode),
+      sandboxOrders: Array.isArray(sandboxOrders) ? sandboxOrders : [],
       turnTracker,
     };
-
+    
     for (let step = 0; step < MAX_TOOL_STEPS; step++) {
       const isFinalForcedStep = step === MAX_TOOL_STEPS - 1;
       const useVisionThisStep = step === 0 && Boolean(base64ImagePayload);

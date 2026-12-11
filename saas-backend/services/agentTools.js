@@ -676,6 +676,8 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
     state,
     activePendingOrder,
     returningCustomerProfile = null,
+    sandboxMode = false,
+    sandboxOrders = [],
     turnTracker,
   } = ctx;
 
@@ -1144,16 +1146,25 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       };
     }
 
-    const isUpdatingPending = state.mode === 'update_pending' && Boolean(state.target_order_id);
+   const isUpdatingPending = state.mode === 'update_pending' && Boolean(state.target_order_id);
     let livePendingRow = null;
 
     if (isUpdatingPending) {
-      const { data: freshOrder } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('org_id', orgId)
-        .eq('order_id', state.target_order_id)
-        .maybeSingle();
+      let freshOrder = null;
+      if (sandboxMode) {
+        freshOrder =
+          (Array.isArray(sandboxOrders) ? sandboxOrders : []).find(
+            (o) => o?.order_id === state.target_order_id
+          ) || null;
+      } else {
+        const { data } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('org_id', orgId)
+          .eq('order_id', state.target_order_id)
+          .maybeSingle();
+        freshOrder = data || null;
+      }
 
       if (!freshOrder) {
         return {
@@ -1211,31 +1222,34 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
     };
 
     if (isUpdatingPending && livePendingRow) {
-      const { error: updateErr } = await supabase
-        .from('orders')
-        .update({
-          customer_name: finalCustomerName,
-          customer_phone: finalPhone,
-          address: finalAddress,
-          products: finalProductsSummary,
-          items: normalizedItems,
-          product_image: primaryImage,
-          quantity: totalQuantity,
-          delivery_charge: state.delivery_fee,
-          total_amount: state.grand_total,
-          custom_details: mergedCustomDetails,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', livePendingRow.id)
-        .eq('org_id', orgId);
+      if (!sandboxMode) {
+        const { error: updateErr } = await supabase
+          .from('orders')
+          .update({
+            customer_name: finalCustomerName,
+            customer_phone: finalPhone,
+            address: finalAddress,
+            products: finalProductsSummary,
+            items: normalizedItems,
+            product_image: primaryImage,
+            quantity: totalQuantity,
+            delivery_charge: state.delivery_fee,
+            total_amount: state.grand_total,
+            custom_details: mergedCustomDetails,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', livePendingRow.id)
+          .eq('org_id', orgId);
 
-      if (updateErr) {
-        console.error('[agentTools] Pending order update error:', updateErr.message);
-        return { ok: false, error: 'DB_UPDATE_FAILED', message: 'Temporary database error while updating order.' };
+        if (updateErr) {
+          console.error('[agentTools] Pending order update error:', updateErr.message);
+          return { ok: false, error: 'DB_UPDATE_FAILED', message: 'Temporary database error while updating order.' };
+        }
       }
 
       const committedReceipt = {
         action: 'updated',
+        sandbox: Boolean(sandboxMode),
         order_id: livePendingRow.order_id,
         customer_name: finalCustomerName,
         customer_phone: finalPhone,
@@ -1246,11 +1260,44 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
         subtotal: state.subtotal,
         delivery_fee: state.delivery_fee,
         grand_total: state.grand_total,
+        custom_details: mergedCustomDetails,
         currency,
       };
 
       // Reset cart to IDLE while retaining last_order_id tracker
       resetStateAfterCommit(state, livePendingRow.order_id);
+      turnTracker.stateDirty = true;
+      turnTracker.committedOrder = committedReceipt;
+
+      return {
+        ok: true,
+        ...committedReceipt,
+        instruction:
+          'Write a self-contained confirmation message directly in your reply including the order_id, every item with quantity and price, delivery fee, and grand total. NEVER say "details below" without writing them.',
+      };
+    }
+
+    // Sandbox Mode: simulate order locally (zero DB insert, never consumes next_org_order_id)
+    if (sandboxMode) {
+      const generatedOrderId = `TEST-ORD-${(Array.isArray(sandboxOrders) ? sandboxOrders.length : 0) + 1}`;
+      const committedReceipt = {
+        action: 'created',
+        sandbox: true,
+        order_id: generatedOrderId,
+        customer_name: finalCustomerName,
+        customer_phone: finalPhone,
+        address: finalAddress,
+        items: normalizedItems,
+        products: finalProductsSummary,
+        quantity: totalQuantity,
+        subtotal: state.subtotal,
+        delivery_fee: state.delivery_fee,
+        grand_total: state.grand_total,
+        custom_details: mergedCustomDetails,
+        currency,
+      };
+
+      resetStateAfterCommit(state, generatedOrderId);
       turnTracker.stateDirty = true;
       turnTracker.committedOrder = committedReceipt;
 
@@ -1319,6 +1366,7 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       subtotal: state.subtotal,
       delivery_fee: state.delivery_fee,
       grand_total: state.grand_total,
+      custom_details: mergedCustomDetails,
       currency,
     };
 
@@ -1345,12 +1393,57 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
     const requestedOrderId = cleanString(args.order_id);
     const digits = normalizeDigits(candidatePhone);
 
-    if (!digits || digits.length < 6) {
+if (!digits || digits.length < 6) {
       return {
         ok: false,
         error: 'PHONE_REQUIRED',
         message:
           'For customer privacy, politely ask the customer for the phone number they used to place the order before checking order status.',
+      };
+    }
+
+    if (sandboxMode) {
+      const filtered = (Array.isArray(sandboxOrders) ? sandboxOrders : [])
+        .filter((o) => {
+          if (!phonesMatch(o?.customer_phone, candidatePhone)) return false;
+          if (
+            requestedOrderId &&
+            String(o?.order_id || '').toLowerCase() !== requestedOrderId.toLowerCase()
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .slice(0, 5);
+
+      if (filtered.length === 0) {
+        return {
+          ok: true,
+          found: false,
+          sandbox: true,
+          orders: [],
+          message: requestedOrderId
+            ? `No sandbox order matching ${requestedOrderId} was found for that phone number in this test session.`
+            : 'No sandbox orders found for that phone number in this test session.',
+        };
+      }
+
+      return {
+        ok: true,
+        found: true,
+        sandbox: true,
+        orders: filtered.map((o) => ({
+          order_id: o.order_id,
+          status: o.status || 'pending',
+          products: o.products,
+          items: Array.isArray(o.items) ? o.items : [],
+          quantity: o.quantity,
+          delivery_fee: o.delivery_charge || 0,
+          total_amount: o.total_amount || 0,
+          currency,
+          created_at: o.created_at,
+          updated_at: o.updated_at || o.created_at,
+        })),
       };
     }
 

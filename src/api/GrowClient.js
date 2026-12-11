@@ -127,6 +127,11 @@ getWorkspace: () => api.get("/settings/workspace"),
 };
 
 
+// In-Dashboard AI Test Playground (Sandbox Mode)
+export const playground = {
+  chat: (payload) => api.post("/playground/chat", payload),
+};
+
 // Backward compatibility for existing app components
 export const Grow = {
   auth: {

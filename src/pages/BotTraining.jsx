@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { supabase } from "@/supabaseClient";
 import { Grow } from "@/api/GrowClient";
-import { Plus, Settings2 } from "lucide-react";
+import { Plus, Settings2, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/use-toast";
 import AiConfigBanner from '../components/bot-training/AiConfigBanner';
@@ -9,6 +9,7 @@ import AiConfigBanner from '../components/bot-training/AiConfigBanner';
 import ProductTable from "../components/bot-training/ProductTable";
 import ProductModal from "../components/bot-training/ProductModal";
 import BotConfigModal from "../components/bot-training/BotConfigModal";
+import AiPlaygroundModal from "../components/bot-training/AiPlaygroundModal";
 
 export default function BotTraining() {
   const [products, setProducts] = useState([]);
@@ -16,6 +17,7 @@ export default function BotTraining() {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
+  const [showPlayground, setShowPlayground] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [search, setSearch] = useState("");
   const [userOrgId, setUserOrgId] = useState(null);
@@ -374,6 +376,14 @@ const handleSaveConfig = async (formData) => {
           </p>
         </div>
                 <div className="flex gap-3">
+          <Button
+            onClick={() => setShowPlayground(true)}
+            variant="outline"
+            className="gap-2 border-teal-500/30 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20"
+          >
+            <Sparkles className="w-4 h-4" /> Test Playground
+          </Button>
+
           <Button 
             onClick={() => setShowConfigModal(true)} 
             variant="outline" 
@@ -428,12 +438,19 @@ const handleSaveConfig = async (formData) => {
           onSave={handleSaveProduct}
         />
 
-        {/* Bot Config Modal Component (FIXED PROPS) */}
+    {/* Bot Config Modal Component (FIXED PROPS) */}
         <BotConfigModal
           isOpen={showConfigModal}
           onClose={() => setShowConfigModal(false)}
           configForm={configForm}
           onSave={handleSaveConfig}
+        />
+
+        {/* In-Dashboard AI Test Playground (Sandbox Mode) */}
+        <AiPlaygroundModal
+          isOpen={showPlayground}
+          onClose={() => setShowPlayground(false)}
+          currencySymbol={configForm.currency_symbol || '$'}
         />
     </div>
   );

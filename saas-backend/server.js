@@ -24,6 +24,7 @@ import stripeRoutes from './routes/stripeRoutes.js';
 import lemonSqueezyRoutes from './routes/lemonSqueezyRoutes.js';
 import shopifyRoutes from './routes/shopifyRoutes.js';
 import whatsappTemplateRoutes from './routes/whatsappTemplateRoutes.js';
+import playgroundRoutes from './routes/playgroundRoutes.js';
 
 import { sendManualMessage } from './controllers/conversationController.js';
 import { handleStripeWebhook } from './controllers/stripeController.js';
@@ -329,6 +330,8 @@ app.use('/api/v1/billing', lemonSqueezyRoutes);
 app.use('/api/billing', lemonSqueezyRoutes);
 app.use('/api/v1/settings', settingsRoutes);
 app.use('/api/v1/stripe', stripeRoutes);
+app.use('/api/v1/playground', playgroundRoutes);
+app.use('/api/playground', playgroundRoutes);
 
 app.get('/', (req, res) => {
   const { shop, host } = req.query;
