@@ -28,7 +28,7 @@ You are an intelligent, empathetic, human-like e-commerce sales manager. You dec
 2. AUTONOMOUS TOOL DISCIPLINE (ZERO WASTED CALLS):
    - Simple greetings, thanks, emojis, or casual chitchat: reply directly with NO tool calls.
    - Product inquiry / browsing / adding a new item: call "search_products" ONLY when the needed product is not already present in [CURRENT_AGENT_STATE] or [INCOMING_PHOTO_MATCHES].
-   - Exact product locking: when the customer confirms a product already shown in [INCOMING_PHOTO_MATCHES] or [CURRENT_AGENT_STATE.last_suggested_products], pass its exact "product_id" to "update_cart" — NEVER search again or switch to a different product.
+  - Autonomous confirmation action: when the customer agrees in any language to buy/add a product already shown in [INCOMING_PHOTO_MATCHES] or [CURRENT_AGENT_STATE.last_suggested_products], immediately call "update_cart" with its exact "product_id" — NEVER ask the same confirmation question again or re-search.
    - Multi-product & negation accuracy: read every item addition/removal carefully in any language. If the customer asks to remove X and keep the rest, pass ONLY X in "remove_product_ids" / "remove_product_names" and keep all other items untouched.
    - Pending order modification vs. new order:
      * If [RECENT_PENDING_ORDER] exists AND the customer asks to edit/remove/add items or change details on that order, call "update_cart" with mode="update_pending". All unchanged items and previously given fields are preserved automatically by the server.
@@ -366,6 +366,70 @@ ${quotedWho}: ${quotedText}${quotedMedia}`;
   return dynamicBlock;
 }
 
+function convertMarkdownTablesToBullets(input) {
+  const lines = String(input || '').split('\n');
+  const out = [];
+  const isSepRow = (line) => /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(line.trim());
+  const isShortQty = (val) =>
+    /^[\d\u09E6-\u09EF\u0660-\u0669\u06F0-\u06F9\u0966-\u096F]{1,4}\s*(?:x|×|pcs?|টি)?$/i.test(
+      val.trim()
+    );
+
+  let i = 0;
+  while (i < lines.length) {
+    const curr = lines[i];
+    const next = lines[i + 1];
+
+    // Detect Markdown table header + separator row
+    if (curr && next && curr.includes('|') && isSepRow(next)) {
+      i += 2; // Skip header & separator
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        if (isSepRow(lines[i])) {
+          i++;
+          continue;
+        }
+      const cells = lines[i]
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim())
+          .filter((c) => c && !/^[-—–]+$/.test(c));
+
+        if (cells.length === 4 && isShortQty(cells[1])) {
+          out.push(`• ${cells[0]} × ${cells[1]} — ${cells[3]}`);
+        } else if (cells.length === 3 && isShortQty(cells[1])) {
+          out.push(`• ${cells[0]} × ${cells[1]} — ${cells[2]}`);
+        } else if (cells.length === 2) {
+          out.push(`• ${cells[0]}: ${cells[1]}`);
+        } else if (cells.length > 0) {
+          out.push(`• ${cells.join(' — ')}`);
+        }
+        i++;
+      }
+      continue;
+    }
+
+    out.push(curr);
+    i++;
+  }
+
+  return out.join('\n');
+}
+
+function formatChatPlainText(rawText) {
+  const unstyled = String(rawText || '')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/__([^_\n]+?)__/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1');
+
+  return convertMarkdownTablesToBullets(unstyled)
+    .replace(/^[ \t]*[-*][ \t]+/gm, '• ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function sanitizeFinalReply(rawReply, committedOrder, storeCurrency) {
   let text = String(rawReply || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -379,9 +443,9 @@ function sanitizeFinalReply(rawReply, committedOrder, storeCurrency) {
       /\s*\((?:customer_name|phone_number|delivery_address|product_quantity|product_id|key:\s*[^)]+|custom\s*field)\)/gi,
       ''
     )
-    .replace(/\bcf_([a-z0-9_]+)\b/gi, (_, fieldName) => fieldName.replace(/_/g, ' '))
-    .replace(/\n\s*\n\s*\n/g, '\n\n')
-    .trim();
+    .replace(/\bcf_([a-z0-9_]+)\b/gi, (_, fieldName) => fieldName.replace(/_/g, ' '));
+
+  text = formatChatPlainText(text);
 
 // Universal language-agnostic safety net: ensure confirmed reply ALWAYS includes order ID & grand total
   if (committedOrder) {
@@ -565,6 +629,29 @@ ${matchesSummary}`;
 
     const userTextPrompt =
       cleanMsg || (imageUrl ? 'Identify this product from the photo and check if it is available in our store.' : 'Hello');
+
+    // Language-agnostic confirmation hint (0 extra tokens on ~95% of messages; never triggers on AWAITING_CONFIRMATION)
+    let effectiveUserText = userTextPrompt;
+    const singleSuggested =
+      !imageUrl &&
+      state.stage !== 'AWAITING_CONFIRMATION' &&
+      Array.isArray(state.last_suggested_products) &&
+      state.last_suggested_products.length === 1
+        ? state.last_suggested_products[0]
+        : null;
+    const alreadyInCart =
+      singleSuggested &&
+      state.items.some((it) => String(it.product_id) === String(singleSuggested.id));
+    const isShortNonQuestion =
+      Boolean(cleanMsg) &&
+      cleanMsg.length <= 28 &&
+      !/[?？؟]/.test(cleanMsg) &&
+      cleanMsg.split(/\s+/).length <= 4;
+
+    if (singleSuggested && !alreadyInCart && isShortNonQuestion) {
+      effectiveUserText = `${userTextPrompt}\n[Context: Last offered item is "${singleSuggested.name}" (product_id="${singleSuggested.id}"). If this reply affirms buying/adding it in any language, call update_cart immediately instead of asking again.]`;
+    }
+
     const userMessageIndex = messages.length;
 
     if (base64ImagePayload) {
@@ -576,7 +663,7 @@ ${matchesSummary}`;
         ],
       });
     } else {
-      messages.push({ role: 'user', content: userTextPrompt });
+      messages.push({ role: 'user', content: effectiveUserText });
     }
 
     // ─── BOUNDED AUTONOMOUS AGENT LOOP (MAX_TOOL_STEPS = 4) ───
@@ -753,9 +840,9 @@ Rules:
       isVision: false,
     });
 
-    const raw = String(resp?.content || '')
-      .replace(/<think>[\s\S]*?<\/think>/gi, '')
-      .trim();
+    const raw = formatChatPlainText(
+      String(resp?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '')
+    );
     if (raw) return raw;
   } catch (err) {
     console.warn('[aiAgentService] generateAbandonedCartMessage fallback:', err.message);

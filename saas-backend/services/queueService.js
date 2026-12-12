@@ -1,7 +1,26 @@
 import crypto from 'node:crypto';
-import { inboundQueue, outboundQueue, abandonedCartQueue } from '../config/queue.js';
+import {
+  inboundQueue,
+  outboundQueue,
+  abandonedCartQueue,
+  redisConnection,
+} from '../config/queue.js';
 
 const VALID_PLATFORMS = ['whatsapp', 'messenger', 'instagram'];
+
+// Coalesces rapid bursts (e.g. IG photo + "do you have this?" sent 1s apart) into 1 LLM call
+const INBOUND_BURST_WINDOW_MS = Math.min(
+  Math.max(Number(process.env.INBOUND_BURST_MS ?? 2500) || 0, 0),
+  10000
+);
+
+const PUSH_BURST_EVENT_LUA = `
+  redis.call("RPUSH", KEYS[1], ARGV[1])
+  redis.call("EXPIRE", KEYS[1], tonumber(ARGV[3]))
+  local prevJobId = redis.call("GET", KEYS[2])
+  redis.call("SET", KEYS[2], ARGV[2], "EX", tonumber(ARGV[3]))
+  return prevJobId
+`;
 
 function sanitizeJobIdPart(value) {
   return String(value).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
@@ -76,37 +95,122 @@ export const enqueueInboundEvent = async ({
     throw new Error(`[INBOUND ENQUEUE ERROR] Invalid platform: ${platform}`);
   }
 
-  // Idempotent Job ID: orgId সহ যাতে মাল্টি-টেন্যান্ট কলিশন না হয়
-  let jobId;
-  if (platformMessageId) {
-    jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`;
-  } else {
-    const fallback = hashPayloadWithWindow({ senderId, messageText, imageUrl });
-    jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-noid-${fallback}`;
+ // 1. Fast Redis deduplication for Meta webhook retries (and 10s fallback if platformMessageId is absent)
+  const dedupKey = platformMessageId
+    ? `inbound:dedup:${sanitizeJobIdPart(orgId)}:${platform}:${hashJobIdPart(platformMessageId)}`
+    : `inbound:dedup:${sanitizeJobIdPart(orgId)}:${platform}:noid:${hashPayloadWithWindow({ senderId, messageText, imageUrl, audioUrl, audioMediaId })}`;
+  const dedupTtl = platformMessageId ? 3600 : 10;
+  const isFirst = await redisConnection.set(dedupKey, '1', 'EX', dedupTtl, 'NX');
+  if (isFirst !== 'OK') {
+    console.log(`[INBOUND DEDUP] Skipping duplicate inbound event (${platformMessageId || 'noid'})`);
+    return { id: dedupKey, skipped: true };
   }
 
-  const job = await inboundQueue.add(
-    `process-${platform}`,
-    {
-      platform,
-      orgId,
-      integrationId,
-      senderId,
-      customerName,
-      messageText,
-      imageUrl,
-      audioUrl,
-      audioMediaId,
-      platformMessageId,
-      replyToMessageId,
-      rawEvent: sanitizeRawEvent(rawEvent),
-      receivedAt: new Date().toISOString(),
-    },
-    { jobId }
-  );
+  try {
+    const receivedAt = new Date().toISOString();
 
-  console.log(`[INBOUND ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Sender: ${senderId}`);
-  return job;
+    // 2. If burst merge is enabled (>0ms), buffer into Redis and schedule a single debounced job
+    if (INBOUND_BURST_WINDOW_MS > 0) {
+      const convHash = hashJobIdPart(`${orgId}:${platform}:${senderId}`);
+      const burstBufferKey = `inbound:burst:${convHash}`;
+      const burstLatestKey = `inbound:burst-latest:${convHash}`;
+      const jobId = `inb-${sanitizeJobIdPart(orgId)}-${platform}-${convHash.slice(0, 12)}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+      const eventItem = {
+        customerName,
+        messageText: messageText || '',
+        imageUrl: imageUrl || null,
+        audioUrl: audioUrl || null,
+        audioMediaId: audioMediaId || null,
+        platformMessageId: platformMessageId || null,
+        replyToMessageId: replyToMessageId || null,
+        receivedAt,
+      };
+
+      const prevJobId = await redisConnection.eval(
+        PUSH_BURST_EVENT_LUA,
+        2,
+        burstBufferKey,
+        burstLatestKey,
+        JSON.stringify(eventItem),
+        jobId,
+        '300'
+      );
+
+      const job = await inboundQueue.add(
+        `process-${platform}`,
+        {
+          platform,
+          orgId,
+          integrationId,
+          senderId,
+          customerName,
+          messageText,
+          imageUrl,
+          audioUrl,
+          audioMediaId,
+          platformMessageId,
+          replyToMessageId,
+          burstBufferKey,
+          burstLatestKey,
+          rawEvent: sanitizeRawEvent(rawEvent),
+          receivedAt,
+        },
+        { jobId, delay: INBOUND_BURST_WINDOW_MS }
+      );
+
+      // Best-effort cancel superseded delayed job (safe even if already active/gone)
+      if (prevJobId && prevJobId !== jobId) {
+        try {
+          const prevJob = await inboundQueue.getJob(prevJobId);
+          if (prevJob) await prevJob.remove();
+        } catch (_) {}
+      }
+
+      console.log(
+        `[INBOUND BURST QUEUED] Job ID: ${job.id} | Delay: ${INBOUND_BURST_WINDOW_MS}ms | Platform: ${platform} | Sender: ${senderId}`
+      );
+      return job;
+    }
+
+    // Fallback direct enqueue when INBOUND_BURST_MS=0
+    let jobId;
+    if (platformMessageId) {
+      jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`;
+    } else {
+      const fallback = hashPayloadWithWindow({ senderId, messageText, imageUrl });
+      jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-noid-${fallback}`;
+    }
+
+    const job = await inboundQueue.add(
+      `process-${platform}`,
+      {
+        platform,
+        orgId,
+        integrationId,
+        senderId,
+        customerName,
+        messageText,
+        imageUrl,
+        audioUrl,
+        audioMediaId,
+        platformMessageId,
+        replyToMessageId,
+        rawEvent: sanitizeRawEvent(rawEvent),
+        receivedAt,
+      },
+      { jobId }
+    );
+
+    console.log(`[INBOUND ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Sender: ${senderId}`);
+    return job;
+  } catch (err) {
+    // Roll back dedup key on enqueue failure so Meta webhook retry is not blocked
+    if (dedupKey) {
+      await redisConnection.del(dedupKey).catch(() => {});
+    }
+    throw err;
+  }
 };
 
 /**
@@ -142,7 +246,7 @@ export const enqueueOutboundMessage = async ({
   const safePriority = normalizePriority(priority);
   const safeDelay = typeof delay === 'number' && delay > 0 ? Math.floor(delay) : 0;
 
-  // Idempotent Job ID: messageId থাকলে স্থায়ী আইডি, না থাকলে ১০ সেকেন্ডের উইন্ডো হ্যাশ
+  // Idempotent Job ID: messageId থাকলে স্থায়ী আইডি, না থাকলে ১০ সেকেন্ডের উইন্ডো হ্যাশ
   let jobId;
   if (messageId) {
     const safeMsgId =
@@ -180,7 +284,6 @@ export const enqueueOutboundMessage = async ({
   console.log(`[QUEUE ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Recipient: ${recipientId}`);
   return job;
 };
-
 
 /**
  * Cancel any pending abandoned-cart reminder for this conversation

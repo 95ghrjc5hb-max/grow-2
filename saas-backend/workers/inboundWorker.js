@@ -361,6 +361,52 @@ const persistInboundAudio = async (orgId, integrationId, platform, rawAudioUrl, 
   }
 };
 
+// --- Helper: Merge rapid burst events (e.g. photo + follow-up text within 2.5s) ---
+const mergeBurstEvents = (rawItems) => {
+  const parsed = [];
+  for (const raw of rawItems) {
+    try {
+      const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (obj && typeof obj === 'object') parsed.push(obj);
+    } catch (_) {}
+  }
+
+  const textParts = [];
+  let customerName = null;
+  let imageUrl = null;
+  let audioUrl = null;
+  let audioMediaId = null;
+  let platformMessageId = null;
+  let replyToMessageId = null;
+
+  for (const item of parsed) {
+    if (item.customerName) customerName = item.customerName;
+    const txt = String(item.messageText || '').trim();
+    const isMediaPlaceholder =
+      (item.imageUrl && (txt === '[Image]' || txt === '[Customer sent an image]')) ||
+      ((item.audioUrl || item.audioMediaId) && txt === '[Voice message]');
+    if (txt && !isMediaPlaceholder) {
+      textParts.push(txt);
+    }
+    if (item.imageUrl) imageUrl = item.imageUrl;
+    if (item.audioUrl) audioUrl = item.audioUrl;
+    if (item.audioMediaId) audioMediaId = item.audioMediaId;
+    if (item.platformMessageId) platformMessageId = item.platformMessageId;
+    if (!replyToMessageId && item.replyToMessageId) replyToMessageId = item.replyToMessageId;
+  }
+
+  return {
+    customerName,
+    messageText: textParts.join('\n'),
+    imageUrl,
+    audioUrl,
+    audioMediaId,
+    platformMessageId,
+    replyToMessageId,
+    mergedCount: parsed.length,
+  };
+};
+
 // ─── INBOUND WORKER ──────────────────────────────────────────────────────────
 
 export const inboundWorker = new Worker(
@@ -371,43 +417,97 @@ export const inboundWorker = new Worker(
       orgId,
       integrationId,
       senderId,
-      customerName,
-      messageText,
-      imageUrl,
-      audioUrl,
-      audioMediaId,
-      platformMessageId,
-      replyToMessageId = null,
+      burstBufferKey = null,
+      burstLatestKey = null,
     } = job.data;
 
-    // 1. Idempotency Guard: Skip if this exact Meta message ID was already saved
-    if (platformMessageId) {
-      const { data: existing } = await supabase
-        .from('messages')
-        .select('id')
-        .eq('org_id', orgId)
-        .eq('platform_message_id', platformMessageId)
-        .maybeSingle();
-
-      if (existing) {
-        console.log(`[INBOUND] Duplicate platformMessageId ${platformMessageId}, skipping.`);
-        return { status: 'skipped', reason: 'duplicate' };
+    let {
+      customerName,
+      messageText,
+      imageUrl = null,
+      audioUrl = null,
+      audioMediaId = null,
+      platformMessageId = null,
+      replyToMessageId = null,
+    } = job.data;
+  // Fast-path: skip already superseded burst jobs before waiting on per-conversation lock
+    if (!job.data._mergedEvent && burstLatestKey) {
+      const latestJobId = await redisConnection.get(burstLatestKey);
+      if (latestJobId && latestJobId !== job.id) {
+        return { status: 'skipped', reason: 'superseded_by_newer_burst' };
       }
     }
-
-    let finalMessageText = messageText || '';
-    const hasIncomingAudio = Boolean(audioUrl || audioMediaId);
-
-    if (!finalMessageText && !imageUrl && !hasIncomingAudio) {
-      console.log(`[INBOUND WORKER] Empty message content for job ${job.id}, skipping.`);
-      return { status: 'skipped', reason: 'empty_content' };
-    }
-
-    // 2. Acquire 0-second Per-Conversation Lock (instant for single msgs; serializes rapid bursts safely)
+    // 1. Acquire Per-Conversation Redis Lock FIRST so burst draining & DB writes never race
     const lockKey = `conv-lock:${orgId}:${platform}:${senderId}`;
     const lockToken = await acquireConversationLock(lockKey);
 
     try {
+      // 1B. Drain coalesced burst buffer (retry-safe via _mergedEvent snapshot + LTRIM)
+      if (job.data._mergedEvent) {
+        ({
+          customerName,
+          messageText,
+          imageUrl,
+          audioUrl,
+          audioMediaId,
+          platformMessageId,
+          replyToMessageId,
+        } = job.data._mergedEvent);
+      } else if (burstBufferKey && burstLatestKey) {
+        const latestJobId = await redisConnection.get(burstLatestKey);
+        if (latestJobId && latestJobId !== job.id) {
+          return { status: 'skipped', reason: 'superseded_by_newer_burst' };
+        }
+
+        const rawItems = await redisConnection.lrange(burstBufferKey, 0, -1);
+        if (!rawItems || rawItems.length === 0) {
+          return { status: 'skipped', reason: 'burst_already_drained' };
+        }
+
+        const merged = mergeBurstEvents(rawItems);
+        await job.updateData({ ...job.data, _mergedEvent: merged });
+        await redisConnection.ltrim(burstBufferKey, rawItems.length, -1);
+
+        if (merged.mergedCount > 1) {
+          console.log(
+            `[INBOUND BURST MERGED] Merged ${merged.mergedCount} events for ${platform}:${senderId}`
+          );
+        }
+
+        ({
+          customerName,
+          messageText,
+          imageUrl,
+          audioUrl,
+          audioMediaId,
+          platformMessageId,
+          replyToMessageId,
+        } = merged);
+      }
+
+      // 2. Idempotency Guard: Skip if this exact Meta message ID was already saved
+      if (platformMessageId) {
+        const { data: existing } = await supabase
+          .from('messages')
+          .select('id')
+          .eq('org_id', orgId)
+          .eq('platform_message_id', platformMessageId)
+          .maybeSingle();
+
+        if (existing) {
+          console.log(`[INBOUND] Duplicate platformMessageId ${platformMessageId}, skipping.`);
+          return { status: 'skipped', reason: 'duplicate' };
+        }
+      }
+
+      let finalMessageText = messageText || '';
+      const hasIncomingAudio = Boolean(audioUrl || audioMediaId);
+
+      if (!finalMessageText && !imageUrl && !hasIncomingAudio) {
+        console.log(`[INBOUND WORKER] Empty message content for job ${job.id}, skipping.`);
+        return { status: 'skipped', reason: 'empty_content' };
+      }
+
       // 3. Persist Incoming Media (Audio or Image) to Supabase Storage FIRST so Inbox never blocks
       const persistedAudioUrl = hasIncomingAudio
         ? await persistInboundAudio(orgId, integrationId, platform, audioUrl, audioMediaId)
