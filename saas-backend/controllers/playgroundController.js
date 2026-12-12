@@ -147,10 +147,13 @@ export const handlePlaygroundChat = async (req, res) => {
       });
     }
 
-    // Load live store bot_configs & products (read-only; zero quota deduction, zero DB writes)
+// Load live store bot_configs & lightweight products (excludes heavy pgvector embedding column)
     const [{ data: botConfig }, { data: products }] = await Promise.all([
       supabase.from('bot_configs').select('*').eq('org_id', orgId).limit(1).maybeSingle(),
-      supabase.from('products').select('*').eq('org_id', orgId),
+      supabase
+        .from('products')
+        .select('id, org_id, name, price, description, stock_status, image_url, shopify_product_id')
+        .eq('org_id', orgId),
     ]);
 
     const safeHistory = Array.isArray(conversationHistory)

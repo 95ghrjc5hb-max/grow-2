@@ -515,9 +515,9 @@ export const inboundWorker = new Worker(
       }
 
       // 9. Fetch Store Products, Rolling Chat History (excluding current msg), Quoted Msg & Pending Order
-      const { data: products } = await supabase
+const { data: products } = await supabase
         .from('products')
-        .select('*')
+        .select('id, org_id, name, price, description, stock_status, image_url, shopify_product_id')
         .eq('org_id', orgId);
 
       let historyQuery = supabase

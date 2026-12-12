@@ -76,8 +76,10 @@ const [configForm, setConfigForm] = useState({
       
       setUserOrgId(currentOrgId);
 
-      // BULLETPROOF FETCH LOGIC: Fetch by org_id OR user_id
-      let query = supabase.from("products").select("*");
+   // BULLETPROOF FETCH LOGIC: Fetch by org_id OR user_id (excludes heavy embedding vector)
+      let query = supabase
+        .from("products")
+        .select("id, org_id, user_id, name, price, description, stock_status, image_url, shopify_product_id");
       if (currentOrgId) {
         query = query.or(`org_id.eq.${currentOrgId},user_id.eq.${user.id}`);
       } else {

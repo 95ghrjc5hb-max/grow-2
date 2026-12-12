@@ -716,10 +716,10 @@ export const handleStorefrontChat = async (req, res) => {
       });
     }
 
-    // Load store catalog so update_cart & send_product_images can verify prices & photos from DB
+// Load lightweight store catalog (excludes heavy pgvector embedding column)
     const { data: products } = await supabase
       .from('products')
-      .select('*')
+      .select('id, org_id, name, price, description, stock_status, image_url, shopify_product_id')
       .eq('org_id', targetOrgId);
 
     let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-8) : [];

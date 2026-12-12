@@ -30,9 +30,7 @@ import { sendManualMessage } from './controllers/conversationController.js';
 import { handleStripeWebhook } from './controllers/stripeController.js';
 import { authenticateToken } from './middleware/authMiddleware.js';
 
-import './workers/outboundWorker.js';
-import './workers/inboundWorker.js';
-import './workers/abandonedCartWorker.js';
+// Workers are loaded conditionally below when RUN_WORKERS !== 'false'
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -360,7 +358,71 @@ app.use((err, req, res, next) => {
   return res.status(status).json({ success: false, error: status === 500 ? 'Internal server error' : err.message });
 });
 
-app.listen(PORT, () => {
+let embeddedWorkers = [];
+
+const httpServer = app.listen(PORT, async () => {
   console.log(`🚀 [CORE] Dedicated Independent Server processing core live on port ${PORT}`);
   console.log(`🛡  [SECURITY] Strict CORS, Helmet & Rate Limiting Active`);
+
+  if (process.env.RUN_WORKERS !== 'false') {
+    try {
+      const [outboundMod, inboundMod, abandonedMod] = await Promise.all([
+        import('./workers/outboundWorker.js'),
+        import('./workers/inboundWorker.js'),
+        import('./workers/abandonedCartWorker.js'),
+      ]);
+      embeddedWorkers = [
+        outboundMod.outboundWorker || outboundMod.default,
+        inboundMod.inboundWorker || inboundMod.default,
+        abandonedMod.abandonedCartWorker || abandonedMod.default,
+      ].filter((w) => w && typeof w.close === 'function');
+
+      const queueNames = embeddedWorkers.map((w) => w.name).filter(Boolean);
+      console.log(
+        `⚙️  [WORKERS] Embedded BullMQ workers active inside API process: ${queueNames.join(', ')}`
+      );
+    } catch (err) {
+      console.error('🔴 [WORKERS] Failed to start embedded workers:', err.message);
+    }
+  } else {
+    console.log(
+      '⚡ [CORE] API-only mode active (RUN_WORKERS=false) — BullMQ handled by dedicated Worker service'
+    );
+  }
 });
+
+let isApiShuttingDown = false;
+async function shutdownApi(signal) {
+  if (isApiShuttingDown) return;
+  isApiShuttingDown = true;
+  console.log(`🛑 [CORE] Received ${signal} — closing HTTP server...`);
+
+  const forceTimer = setTimeout(() => {
+    console.error('⚠️  [CORE] Shutdown timeout reached, forcing exit.');
+    process.exit(1);
+  }, 20000);
+  forceTimer.unref();
+
+  const serverClosed = new Promise((resolve) => httpServer.close(() => resolve()));
+  if (typeof httpServer.closeIdleConnections === 'function') {
+    httpServer.closeIdleConnections();
+  }
+  await serverClosed;
+
+  if (embeddedWorkers.length > 0) {
+    await Promise.allSettled(embeddedWorkers.map((w) => w.close()));
+  }
+
+  try {
+    const { closeRedisConnections } = await import('./config/queue.js');
+    if (typeof closeRedisConnections === 'function') {
+      await closeRedisConnections();
+    }
+  } catch (e) {}
+
+  clearTimeout(forceTimer);
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdownApi('SIGTERM'));
+process.on('SIGINT', () => shutdownApi('SIGINT'));
