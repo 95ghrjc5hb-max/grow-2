@@ -79,25 +79,23 @@ const sendAlertToChannels = async (orgId, eventType, textMessage) => {
 
 // --- Helper: Safe Message Insert (falls back gracefully if optional columns are missing) ---
 const insertMessageSafe = async (payload) => {
-  const { data, error } = await supabase.from('messages').insert(payload).select('id').single();
-  if (!error) return data;
+  const optionalCols = ['status', 'image_url', 'media_url', 'media_type', 'reply_to_message_id'];
+  const current = { ...payload };
 
-  if (
-    error.message &&
-    (error.message.includes('status') ||
-      error.message.includes('image_url') ||
-      error.message.includes('media_url') ||
-      error.message.includes('media_type') ||
-      error.message.includes('reply_to_message_id'))
-  ) {
-    const { status, image_url, media_url, media_type, reply_to_message_id, ...minimalPayload } = payload;
-    const retry = await supabase.from('messages').insert(minimalPayload).select('id').single();
-    if (!retry.error) return retry.data;
-    console.error('[MSG INSERT ERROR]', retry.error.message);
+  for (let attempt = 0; attempt <= optionalCols.length; attempt++) {
+    const { data, error } = await supabase.from('messages').insert(current).select('id').single();
+    if (!error) return data;
+
+    const msg = String(error.message || '');
+    const missingCol = optionalCols.find((col) => col in current && msg.includes(col));
+    if (missingCol) {
+      delete current[missingCol];
+      continue;
+    }
+
+    console.error('[MSG INSERT ERROR]', msg);
     return null;
   }
-
-  console.error('[MSG INSERT ERROR]', error.message);
   return null;
 };
 
@@ -117,12 +115,11 @@ const getOrCreateConversation = async (orgId, channel, customerId, customerName,
       return null;
     }
 
-    if (conv) {
+if (conv) {
       await supabase
         .from('conversations')
         .update({
           last_message: initialMessage,
-          message_count: (conv.message_count || 0) + 1,
           updated_at: new Date().toISOString(),
         })
         .eq('id', conv.id);
@@ -139,7 +136,7 @@ const getOrCreateConversation = async (orgId, channel, customerId, customerName,
         last_message: initialMessage,
         status: 'open',
         ai_active: true,
-        message_count: 1,
+        message_count: 0,
         updated_at: new Date().toISOString(),
       })
       .select()
@@ -379,6 +376,8 @@ const mergeBurstEvents = (rawItems) => {
   let platformMessageId = null;
   let replyToMessageId = null;
 
+let imagePlatformMessageId = null;
+
   for (const item of parsed) {
     if (item.customerName) customerName = item.customerName;
     const txt = String(item.messageText || '').trim();
@@ -388,13 +387,19 @@ const mergeBurstEvents = (rawItems) => {
     if (txt && !isMediaPlaceholder) {
       textParts.push(txt);
     }
-    if (item.imageUrl) imageUrl = item.imageUrl;
+    if (item.imageUrl) {
+      imageUrl = item.imageUrl;
+      if (item.platformMessageId) imagePlatformMessageId = item.platformMessageId;
+    }
     if (item.audioUrl) audioUrl = item.audioUrl;
     if (item.audioMediaId) audioMediaId = item.audioMediaId;
     if (item.platformMessageId) platformMessageId = item.platformMessageId;
     if (!replyToMessageId && item.replyToMessageId) replyToMessageId = item.replyToMessageId;
   }
 
+  if (imagePlatformMessageId) {
+    platformMessageId = imagePlatformMessageId;
+  }
   return {
     customerName,
     messageText: textParts.join('\n'),
@@ -629,29 +634,63 @@ const { data: products } = await supabase
         historyQuery = historyQuery.neq('id', savedCustomerMsg.id);
       }
 
-      const { data: chatHistory } = await historyQuery
+     const { data: chatHistory } = await historyQuery
         .order('created_at', { ascending: false })
-        .limit(8);
+        .limit(16);
 
-      const conversationHistory = (chatHistory || []).reverse().map((m) => ({
-        role: m.sender === 'customer' ? 'user' : 'assistant',
-        content: m.content || '',
-        direction: m.sender === 'customer' ? 'incoming' : 'outgoing',
-        message: m.content || '',
-      }));
+      const conversationHistory = (chatHistory || [])
+        .filter((m) => !(m.sender !== 'customer' && m.content === '[Image]'))
+        .slice(0, 8)
+        .reverse()
+        .map((m) => ({
+          role: m.sender === 'customer' ? 'user' : 'assistant',
+          content: m.content || '',
+          direction: m.sender === 'customer' ? 'incoming' : 'outgoing',
+          message: m.content || '',
+        }));
 
-      // Resolve Swipe-to-Reply quoted message if present
+     // Resolve Swipe-to-Reply quoted message if present (safe fallback if provider_message_id column is absent)
       let repliedToMessage = null;
-     if (replyToMessageId && /^[a-zA-Z0-9_.:+=$/-]{1,256}$/.test(String(replyToMessageId))) {
+      if (replyToMessageId && /^[a-zA-Z0-9_.:+=$/-]{1,256}$/.test(String(replyToMessageId))) {
         const safeMid = String(replyToMessageId).trim();
-        const { data: quotedRow } = await supabase
+        let { data: quotedRow, error: quotedErr } = await supabase
           .from('messages')
           .select('sender, content, image_url, media_type')
           .eq('conversation_id', conv.id)
           .or(`platform_message_id.eq."${safeMid}",provider_message_id.eq."${safeMid}"`)
           .limit(1)
           .maybeSingle();
-        if (quotedRow) repliedToMessage = quotedRow;
+
+        if (quotedErr && quotedErr.message?.includes('provider_message_id')) {
+          ({ data: quotedRow } = await supabase
+            .from('messages')
+            .select('sender, content, image_url, media_type')
+            .eq('conversation_id', conv.id)
+            .eq('platform_message_id', safeMid)
+            .limit(1)
+            .maybeSingle());
+        }
+
+        if (quotedRow) {
+          let matchedProduct = null;
+          if (quotedRow.image_url && Array.isArray(products) && products.length > 0) {
+            const qUrl = String(quotedRow.image_url).trim();
+            const found = products.find((p) => String(p.image_url || '').includes(qUrl));
+            if (found) {
+              matchedProduct = {
+                id: String(found.id),
+                name: found.name,
+                price: Number(found.price || 0) || 0,
+                in_stock:
+                  String(found.stock_status || 'in_stock')
+                    .trim()
+                    .toLowerCase()
+                    .replace(/\s+/g, '_') !== 'out_of_stock',
+              };
+            }
+          }
+          repliedToMessage = { ...quotedRow, matched_product: matchedProduct };
+        }
       }
 
       // Fetch active pending order for this conversation (modifiable ONLY while status === 'pending')
@@ -842,16 +881,14 @@ const { data: products } = await supabase
             ? { type: 'text', text: { body: replyText } }
             : { text: replyText };
 
-        const botPrimaryImage = imagesToSend.length > 0 ? imagesToSend[0] : null;
-
         const savedMsg = await insertMessageSafe({
           conversation_id: conv.id,
           org_id: orgId,
           sender: 'bot',
           content: replyText,
-          image_url: botPrimaryImage,
-          status: 'queued',
-          created_at: new Date().toISOString(),
+          image_url: null,
+        status: 'queued',
+          created_at: new Date(Date.now() + (i + 1) * 50).toISOString(),
         });
 
         await enqueueOutboundMessage({
@@ -873,7 +910,7 @@ const { data: products } = await supabase
           .eq('id', conv.id);
       }
 
-      // 15. Enqueue DB-Verified Product Images (only when AI explicitly called send_product_images)
+      // 15. Enqueue DB-Verified Product Images (save row with messageId so Swipe-to-Reply on bot photos resolves)
       for (let i = 0; i < imagesToSend.length; i++) {
         const cleanUrl = imagesToSend[i];
         const imagePayload =
@@ -886,12 +923,25 @@ const { data: products } = await supabase
                 },
               };
 
+        const savedImgMsg = await insertMessageSafe({
+          conversation_id: conv.id,
+          org_id: orgId,
+          sender: 'bot',
+          content: '[Image]',
+          image_url: cleanUrl,
+          media_url: cleanUrl,
+          media_type: 'image',
+          status: 'queued',
+          created_at: new Date().toISOString(),
+        });
+
         await enqueueOutboundMessage({
           platform,
           orgId,
           integrationId,
           recipientId: senderId,
           messagePayload: imagePayload,
+          messageId: savedImgMsg?.id || null,
           conversationId: conv.id,
           senderType: 'bot',
           isHandoverMessage: isHandover,

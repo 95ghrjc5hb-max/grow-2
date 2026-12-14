@@ -109,9 +109,9 @@ export const AGENT_TOOL_SCHEMAS = [
           type: 'string',
           description: 'Customer phone number if provided.',
         },
-        delivery_address: {
+       delivery_address: {
           type: 'string',
-          description: 'Customer delivery address if provided.',
+          description: 'Customer delivery address ONLY if provided (clean location/address text without request verbs).',
         },
         delivery_zone: {
           type: 'string',
@@ -140,9 +140,9 @@ export const AGENT_TOOL_SCHEMAS = [
           description:
             'Defaults to true for returning customers to auto-fill missing details from [RETURNING_VIP_PROFILE]. Set false ONLY if the customer explicitly says they do not want to reuse their previous details.',
         },
-        clear_cart: {
+     clear_cart: {
           type: 'boolean',
-          description: 'Set true ONLY if the customer explicitly asks to cancel/empty the entire cart.',
+          description: 'Set true ONLY to empty an unsubmitted draft cart (NEVER cancels an already placed order).',
         },
       },
       required: [],
@@ -207,8 +207,8 @@ export const AGENT_TOOL_SCHEMAS = [
   {
     name: 'escalate_to_human',
     description:
-      'Alert the merchant human support team. Call ONLY after the customer explicitly confirms they want human support, or in cases of severe abuse/spam/payment disputes.',
-    parameters: {
+      'Alert the merchant human support team. Call IMMEDIATELY when the customer explicitly asks for a human/agent, demands a refund/dispute, or shows severe abuse/spam.',
+  parameters: {
       type: 'object',
       properties: {
         reason: {
@@ -359,6 +359,7 @@ export function normalizeAgentState(rawDraft) {
           id: cleanString(p.id),
           name: cleanString(p.name),
           price: parseMoney(p.price, 0),
+          in_stock: p.in_stock !== false,
         }))
     : [];
 
@@ -732,17 +733,20 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
       };
     });
 
-    if (compactProducts.length > 0) {
+   if (compactProducts.length > 0) {
       state.last_suggested_products = compactProducts.slice(0, 5).map((p) => ({
         id: p.product_id,
         name: p.name,
         price: p.price,
+        in_stock: p.in_stock,
       }));
       if (state.stage === 'IDLE') {
         state.stage = 'DISCOVERY';
       }
       turnTracker.stateDirty = true;
     }
+
+    const allOutOfStock = compactProducts.length > 0 && compactProducts.every((p) => !p.in_stock);
 
     return {
       ok: true,
@@ -751,15 +755,36 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
       note:
         compactProducts.length === 0
           ? 'No matching products found in store inventory. Do not invent or substitute unrelated products.'
-          : compactProducts.length > 1
-            ? 'Multiple products matched. If customer inquiry was vague, ask which exact one they want or ask for a photo.'
-            : 'Single exact match found.',
+          : allOutOfStock
+            ? 'Matching product(s) found, but currently OUT OF STOCK (in_stock=false). Clearly tell the customer it is unavailable in their active language; do not ask for photos or add to cart.'
+            : compactProducts.length > 1
+              ? 'Multiple products matched. List their exact names, prices, and stock availability clearly in the customer active language and ask which one they want.'
+              : 'Single exact match found.',
     };
   }
 
-  // ── TOOL 2: update_cart ──
+ // ── TOOL 2: update_cart ──
   if (toolName === 'update_cart') {
+    const requestedMode = cleanString(args.mode);
+
     if (args.clear_cart === true) {
+      if (requestedMode === 'update_pending' || state.mode === 'update_pending') {
+        return {
+          ok: false,
+          error: 'CANNOT_CANCEL_PLACED_ORDER',
+          message:
+            'clear_cart only empties an unsubmitted draft cart and CANNOT cancel an already placed order. Inform the customer and offer human support to cancel their order.',
+        };
+      }
+      if (state.items.length === 0) {
+        return {
+          ok: false,
+          error: 'CART_ALREADY_EMPTY',
+          message:
+            'Draft cart is already empty. Already placed orders cannot be cancelled via clear_cart—offer human support if they want to cancel an existing order.',
+        };
+      }
+
       state.items = [];
       state.mode = 'create_new';
       state.target_order_id = null;
@@ -768,11 +793,11 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
       state.delivery_fee = 0;
       state.grand_total = 0;
       turnTracker.stateDirty = true;
-      return { ok: true, stage: 'IDLE', message: 'Cart cleared.' };
+      return { ok: true, stage: 'IDLE', message: 'Draft cart cleared.' };
     }
 
     const prevFingerprint = fingerprintCartItems(state.items);
-    const requestedMode = cleanString(args.mode);
+    const prevDetailsFp = `${state.customer_name || ''}|${state.phone_number || ''}|${state.delivery_address || ''}`;
 
     // Hydrate from activePendingOrder when switching into update_pending mode
     if (requestedMode === 'update_pending') {
@@ -830,6 +855,7 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
     }
 
     const unresolvedProducts = [];
+    const outOfStockProducts = [];
 
     // A. Remove items by product_id or product_name
     const removeIds = new Set(
@@ -871,7 +897,7 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
         }
 
 if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g, '_') === 'out_of_stock') {
-          unresolvedProducts.push(`${prod.name} (out of stock)`);
+          outOfStockProducts.push(prod.name || prod.title || 'Item');
           continue;
         }
 
@@ -944,34 +970,53 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       }
     }
 
+    const isJunkPlaceholder = (val) =>
+      /^(?:n\/a|na|none|unknown|not\s*provided|null|undefined|\?+|-+)$/i.test(String(val || '').trim());
+
     // D. Update customer checkout details (strictly respecting Bot Config enabled fields)
-    if (fieldsConfig.enabledIds.has('customer_name') && cleanString(args.customer_name)) {
+    if (
+      fieldsConfig.enabledIds.has('customer_name') &&
+      cleanString(args.customer_name) &&
+      !isJunkPlaceholder(args.customer_name)
+    ) {
       state.customer_name = cleanString(args.customer_name);
     }
-    if (fieldsConfig.enabledIds.has('phone_number') && cleanString(args.phone_number)) {
+    if (
+      fieldsConfig.enabledIds.has('phone_number') &&
+      cleanString(args.phone_number) &&
+      !isJunkPlaceholder(args.phone_number)
+    ) {
       state.phone_number = cleanString(args.phone_number);
     }
-    if (fieldsConfig.enabledIds.has('delivery_address') && cleanString(args.delivery_address)) {
+    if (
+      fieldsConfig.enabledIds.has('delivery_address') &&
+      cleanString(args.delivery_address) &&
+      !isJunkPlaceholder(args.delivery_address)
+    ) {
       state.delivery_address = cleanString(args.delivery_address);
     }
     if (cleanString(args.delivery_zone)) {
       state.delivery_zone = cleanString(args.delivery_zone);
     }
 
-    // Map custom_fields by label OR id -> store under internal id, accept raw verbatim text
+    // Map custom_fields by label OR id -> store under internal id, ignoring echoed labels/placeholders
     if (Array.isArray(args.custom_fields)) {
       for (const cf of args.custom_fields) {
         if (!cf || typeof cf !== 'object') continue;
         const rawLabel = cleanString(cf.label);
         const rawValue = cleanString(cf.value);
-        if (!rawLabel || rawValue === null) continue;
+        if (!rawLabel || rawValue === null || isJunkPlaceholder(rawValue)) continue;
 
         const lowerLabel = rawLabel.toLowerCase();
         const matchedField = fieldsConfig.customFields.find(
           (f) => f.label.toLowerCase() === lowerLabel || f.id.toLowerCase() === lowerLabel
         );
 
-      if (matchedField) {
+        if (
+          matchedField &&
+          rawValue.toLowerCase() !== matchedField.label.toLowerCase() &&
+          rawValue.toLowerCase() !== matchedField.id.toLowerCase()
+        ) {
           state.custom_details[matchedField.id] = rawValue;
         }
       }
@@ -1044,9 +1089,16 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       explicitZone
     );
 
-    const nextFingerprint = fingerprintCartItems(state.items);
+  const nextFingerprint = fingerprintCartItems(state.items);
+    const nextDetailsFp = `${state.customer_name || ''}|${state.phone_number || ''}|${state.delivery_address || ''}`;
     const totalChanged = Boolean(prevFingerprint) && prevGrandTotal > 0 && prevGrandTotal !== state.grand_total;
-    if (prevFingerprint !== nextFingerprint || totalChanged || requestedMode === 'update_pending') {
+    const detailsChanged = Boolean(prevFingerprint) && prevDetailsFp !== nextDetailsFp;
+    if (
+      prevFingerprint !== nextFingerprint ||
+      totalChanged ||
+      detailsChanged ||
+      requestedMode === 'update_pending'
+    ) {
       // Lock commit_order for the remainder of this turn so customer MUST see and confirm the updated summary first
       turnTracker.cartMutatedThisTurn = true;
     }
@@ -1089,14 +1141,18 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       },
       missing_required_fields: missingRequiredLabels,
       unresolved_products: unresolvedProducts,
+      out_of_stock_products: outOfStockProducts,
       next_step:
-        state.items.length === 0
+        (outOfStockProducts.length > 0
+          ? `Note: ${outOfStockProducts.join(', ')} is currently OUT OF STOCK and was NOT added — inform the customer clearly in their active language. `
+          : '') +
+        (state.items.length === 0
           ? 'Cart is empty. Ask which product the customer wants.'
           : missingRequiredLabels.length > 0
             ? `Ask customer politely ONLY for these missing details (using plain human words): ${missingRequiredLabels.join(', ')}.`
             : vipAutoFilled
               ? 'Returning VIP customer details were auto-loaded from their previous order! Present the complete itemized summary WITH their saved name/phone/address, Delivery Fee, and Grand Total, and invite them to reply YES to confirm in 1 tap (or let you know if any detail changed). Do NOT call commit_order yet.'
-              : 'All details complete. Present the exact itemized summary above with Delivery Fee and Grand Total, and ask the customer to explicitly confirm (YES/Confirm). Do NOT call commit_order yet.',
+              : 'All details complete. Present the exact itemized summary above with Delivery Fee and Grand Total, and ask the customer to explicitly confirm (YES/Confirm). Do NOT call commit_order yet.'),
     };
   }
 
@@ -1537,10 +1593,10 @@ if (!digits || digits.length < 6) {
     };
   }
 
-  // ── TOOL 6: escalate_to_human ──
+ // ── TOOL 6: escalate_to_human ──
   if (toolName === 'escalate_to_human') {
     const reason = cleanString(args.reason) || 'Customer requested human assistance';
-    const escalationContact = cleanString(botConfig?.support_contact) || 'our support team';
+    const escalationContact = cleanString(botConfig?.support_contact);
 
     turnTracker.handover = true;
     turnTracker.handoverReason = reason;
@@ -1548,8 +1604,10 @@ if (!digits || digits.length < 6) {
     return {
       ok: true,
       notified: true,
-      support_contact: escalationContact,
-      instruction: `Inform the customer in their language that human support has been notified and will join soon (they can also reach: ${escalationContact}). Continue assisting politely if they ask anything else.`,
+      support_contact: escalationContact || null,
+      instruction: escalationContact
+        ? `Inform the customer naturally in their active language that a team member has been notified and will join soon, and share this support contact: ${escalationContact}. Continue assisting politely if they ask anything else.`
+        : 'Inform the customer naturally in their active language that a team member has been notified and will join soon. Do NOT invent a support contact or write placeholder text like "our support team". Continue assisting politely if they ask anything else.',
     };
   }
 

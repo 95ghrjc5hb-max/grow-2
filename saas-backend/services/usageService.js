@@ -3,6 +3,13 @@ import { supabase } from '../config/supabase.js';
 const DB_TIMEOUT_MS = 8000;
 const MAX_ATOMIC_RETRIES = 3;
 
+console.log('[USAGE DEBUG - DB QUERY RESULT]:', {
+      meta_plan: billing?.meta_plan || null,
+      meta_status: billing?.meta_status || null,
+      meta_customers_limit: billing?.meta_customers_limit ?? null,
+      meta_customers_used: billing?.meta_customers_used ?? null,
+      databaseError: billingErr || null,
+    });
 /**
  * Helper: Enforces a strict timeout on Supabase queries so a hanging DB connection
  * fails closed instead of hanging the worker indefinitely.

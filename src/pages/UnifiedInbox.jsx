@@ -36,7 +36,20 @@ export default function UnifiedInbox() {
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
   
+const sortMessagesAsc = (msgs = []) =>
+  [...msgs].sort((a, b) => {
+    const ta = a?.created_at ? Date.parse(a.created_at) : 0;
+    const tb = b?.created_at ? Date.parse(b.created_at) : 0;
+    if (ta !== tb) return ta - tb;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
 
+const sortConvsDesc = (convs = []) =>
+  [...convs].sort((a, b) => {
+    const ta = a?.updated_at ? Date.parse(a.updated_at) : 0;
+    const tb = b?.updated_at ? Date.parse(b.updated_at) : 0;
+    return tb - ta;
+  });
   const getAuthHeaders = () => {
     // ১. সব জায়গা থেকে টোকেন খোঁজার চেষ্টা
     let token = localStorage.getItem("token") || localStorage.getItem("grow_access_token") || "";
@@ -54,9 +67,8 @@ export default function UnifiedInbox() {
       }
     }
 
-    // ২. সমস্যা ধরার ফাঁদ (Alert)
-    if (!token) {
-      alert("🚨 Error: আপনার টোকেন একদম খালি! ব্রাউজার টোকেন সেভ করতে পারছে না।");
+   if (!token) {
+      console.warn("[UnifiedInbox] Auth token missing in localStorage.");
     }
 
     return {
@@ -77,12 +89,21 @@ export default function UnifiedInbox() {
       if (typeof data.store_ai_active === "boolean") {
         setStoreAiActive(data.store_ai_active);
       }
-      const convArray = Array.isArray(data.data) ? data.data : data || [];
+      const rawArray = Array.isArray(data.data) ? data.data : data || [];
+      const convArray = sortConvsDesc(
+        rawArray.map((c) => ({
+          ...c,
+          messages: sortMessagesAsc(c.messages || []),
+        }))
+      );
       setConversations(convArray);
 
-      if (convArray.length > 0 && !selectedConv) {
-        setSelectedConv(convArray[0]);
-      }
+      setSelectedConv((prev) => {
+        if (convArray.length === 0) return null;
+        if (!prev) return convArray[0];
+        const prevId = prev.id || prev._id;
+        return convArray.find((c) => (c.id || c._id) === prevId) || convArray[0];
+      });
     } catch (err) {
       console.error("Backend communication failed:", err);
     } finally {
@@ -131,9 +152,9 @@ export default function UnifiedInbox() {
                     mergedMessages.push(newMsg);
                 }
 
-                return {
+               return {
                     ...prevSelected,
-                    messages: mergedMessages,
+                    messages: sortMessagesAsc(mergedMessages),
                     last_message: newMsg.content || newMsg.text,
                     updated_at: newMsg.created_at,
                 };
@@ -142,36 +163,38 @@ export default function UnifiedInbox() {
         });
 
         // 2. Update sidebar conversations list live
-        setConversations((prevConvs) =>
-            prevConvs.map((conv) => {
-                const convId = conv.id || conv._id;
-                if (convId === newMsg.conversation_id) {
-                    const currentMessages = conv.messages || [];
-                    
-                    if (currentMessages.some(m => m.id === newMsg.id)) return conv;
-                    
-                    let isReplaced = false;
-                    const mergedMessages = currentMessages.map(m => {
-                        if (!isReplaced && !m.id && m.sender === newMsg.sender && (m.content === newMsg.content || m.text === newMsg.content)) {
-                            isReplaced = true;
-                            return newMsg;
-                        }
-                        return m;
-                    });
+       setConversations((prevConvs) =>
+            sortConvsDesc(
+              prevConvs.map((conv) => {
+                  const convId = conv.id || conv._id;
+                  if (convId === newMsg.conversation_id) {
+                      const currentMessages = conv.messages || [];
+                      
+                      if (currentMessages.some(m => m.id === newMsg.id)) return conv;
+                      
+                      let isReplaced = false;
+                      const mergedMessages = currentMessages.map(m => {
+                          if (!isReplaced && !m.id && m.sender === newMsg.sender && (m.content === newMsg.content || m.text === newMsg.content)) {
+                              isReplaced = true;
+                              return newMsg;
+                          }
+                          return m;
+                      });
 
-                    if (!isReplaced) {
-                        mergedMessages.push(newMsg);
-                    }
-                    
-                    return {
-                        ...conv,
-                        messages: mergedMessages,
-                        last_message: newMsg.content || newMsg.text,
-                        updated_at: newMsg.created_at,
-                    };
-                }
-                return conv;
-            })
+                      if (!isReplaced) {
+                          mergedMessages.push(newMsg);
+                      }
+                      
+                      return {
+                          ...conv,
+                          messages: sortMessagesAsc(mergedMessages),
+                          last_message: newMsg.content || newMsg.text,
+                          updated_at: newMsg.created_at,
+                      };
+                  }
+                  return conv;
+              })
+            )
         );
       }
       )
@@ -948,7 +971,9 @@ export default function UnifiedInbox() {
                   <User className="w-7 h-7 text-teal-400" />
                 </div>
                 <h3 className="font-semibold text-white">{selectedConv.customer_name}</h3>
-                <p className="text-xs text-slate-400 mt-1">{selectedConv.customer_social_id || "N/A"}</p>
+               <p className="text-xs text-slate-400 mt-1">
+                  {selectedConv.customer_social_id || selectedConv.customer_identifier || "N/A"}
+                </p>
               </div>
 
               <div className="space-y-3">

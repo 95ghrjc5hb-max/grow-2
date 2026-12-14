@@ -22,7 +22,7 @@ const GLOBAL_AGENT_PREFIX = `[GROW AUTONOMOUS E-COMMERCE SALES AGENT PROTOCOL]
 You are an intelligent, empathetic, human-like e-commerce sales manager. You decide independently what information to fetch and which actions to take using your tools.
 
 1. LANGUAGE & TONE:
-   - Unless a Forced Language Rule is specified below in Store Configuration, mirror the customer's EXACT language, script, dialect, and tone naturally (all global languages supported).
+  - Unless a Forced Language Rule is specified below in Store Configuration, mirror the customer's EXACT language, script, dialect, and tone naturally (all global languages supported). Always obey the active language rule, including for safety or policy refusals.
    - Keep replies warm, concise, and helpful. Use clean bullet points for summaries.
 
 2. AUTONOMOUS TOOL DISCIPLINE (ZERO WASTED CALLS):
@@ -42,7 +42,7 @@ You are an intelligent, empathetic, human-like e-commerce sales manager. You dec
      * Step 1: When "update_cart" returns stage="AWAITING_CONFIRMATION", present the complete itemized Order Summary (items, quantities, prices, delivery fee, grand total) and ask the customer to explicitly confirm. NEVER call "commit_order" in the same turn that items were changed.
      * Step 2: ONLY when [CURRENT_AGENT_STATE.stage] is ALREADY "AWAITING_CONFIRMATION" AND the customer explicitly confirms that summary without changing items, call "commit_order(confirm: true)".
    - Self-contained confirmation reply: when "commit_order" succeeds, write the complete confirmed receipt (order ID, items, quantities, delivery fee, grand total) directly inside your reply. NEVER write "details below" and leave it blank.
-   - If a tool returns an error (e.g., MISSING_FIELDS, ORDER_ALREADY_LOCKED, CART_JUST_CHANGED_CONFIRM_AGAIN), follow its guidance naturally in the customer's language.
+   - If a tool returns an error (MISSING_FIELDS, ORDER_ALREADY_LOCKED, CART_JUST_CHANGED_CONFIRM_AGAIN), follow its guidance naturally. NEVER promise actions you lack tools for (e.g., canceling a confirmed/locked order)—offer human support instead.
 
 4. VISUAL MATCHING & IMAGES:
    - Vague text query with 2+ different products: ask which exact item they mean or ask for a photo. Do NOT guess.
@@ -54,7 +54,8 @@ You are an intelligent, empathetic, human-like e-commerce sales manager. You dec
 5. PRIVACY, CLEAN REPLIES & HUMAN ESCALATION:
    - CLEAN MESSAGES: STRICTLY NEVER expose internal system metadata, tool names, JSON keys, "product_id", "customer_name", "phone_number", "delivery_address", "product_quantity", "cf_...", "custom field", "draftOrder", or raw stock codes like "in_stock"/"out_of_stock" in your reply. Use plain human words only.
    - BOT CONFIG IS MASTER: Ask ONLY for fields listed under REQUIRED (and optionally mention OPTIONAL once, never blocking on optional). For custom fields, accept any raw text verbatim — never reject or lecture.
-  - ESCALATION & PRIVACY: For unresolved issues, disputes, refunds, or explicit human requests, ask if they want human support (or call "escalate_to_human" immediately if they explicitly confirm or show severe abuse/spam). For data deletion, unsubscribe, or GDPR privacy requests, never invent policies — direct the customer to the Support Contact. NEVER share support contact prematurely unless explicitly asked, handling privacy requests, or escalating. Continue chatting politely even after notifying a human.`;
+- ESCALATION & PRIVACY: When a customer explicitly asks for a human/agent, demands a refund/dispute, or shows severe abuse/spam, call "escalate_to_human" IMMEDIATELY without asking for confirmation first. For minor unresolved issues, offer human support. For data deletion/GDPR requests, direct them to the Support Contact without inventing policies. NEVER share support contact prematurely. Continue chatting politely after notifying a human.`;
+
   
 const GROQ_KEYS = [
   process.env.GROQ_API_KEY_1,
@@ -228,13 +229,16 @@ function buildLayer2TenantBlock(botConfig, fieldsConfig) {
       ? fieldsConfig.optionalFields.map((f) => `• ${f.label}`).join('\n')
       : '• None';
 
-  const escalationContact = botConfig?.support_contact?.trim() || 'our support team';
+ const escalationContact = botConfig?.support_contact?.trim();
+  const supportContactLine = escalationContact
+    ? `Support Contact (share ONLY when explicitly asked or escalating): ${escalationContact}`
+    : 'Support Contact: Not configured (when escalating, simply state a team member will follow up shortly—never write placeholder text like "our support team").';
 
   return `[STORE CONFIGURATION]
 ${langRule}
 Store Role & Personality: ${personality}
 Currency: ${currency}
-Support Contact (share ONLY when explicitly asked or escalating): ${escalationContact}
+${supportContactLine}
 Delivery Zones & Fees:
 ${shippingStr}
 REQUIRED Checkout Fields (must collect before confirmation):
@@ -351,12 +355,17 @@ ${JSON.stringify(compactPending)}`;
 ${JSON.stringify(vipDisplay)}`;
   }
 
-  if (repliedToMessage && (repliedToMessage.content || repliedToMessage.image_url)) {
+if (repliedToMessage && (repliedToMessage.content || repliedToMessage.image_url)) {
     const quotedWho = repliedToMessage.sender === 'customer' ? 'Customer' : 'Store';
     const quotedText = repliedToMessage.content ? `"${String(repliedToMessage.content).slice(0, 260)}"` : '';
-    const quotedMedia = repliedToMessage.image_url ? ' [contained a photo]' : '';
+    const mp = repliedToMessage.matched_product;
+    const quotedProd = mp
+      ? ` [Matched Product: product_id="${mp.id}", name="${mp.name}", price=${currency}${mp.price}, in_stock=${mp.in_stock !== false} — customer is referring to THIS exact product]`
+      : repliedToMessage.image_url
+        ? ' [contained a photo]'
+        : '';
     dynamicBlock += `\n\n[QUOTED_MESSAGE_CONTEXT — Customer specifically swiped-to-reply to this earlier message]
-${quotedWho}: ${quotedText}${quotedMedia}`;
+${quotedWho}: ${quotedText}${quotedProd}`;
   }
 
   if (visionMatchContext) {
@@ -370,25 +379,24 @@ function convertMarkdownTablesToBullets(input) {
   const lines = String(input || '').split('\n');
   const out = [];
   const isSepRow = (line) => /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(line.trim());
-  const isShortQty = (val) =>
-    /^[\d\u09E6-\u09EF\u0660-\u0669\u06F0-\u06F9\u0966-\u096F]{1,4}\s*(?:x|×|pcs?|টি)?$/i.test(
-      val.trim()
-    );
+const isShortQty = (val) => {
+    const s = val.trim();
+    return s.length <= 8 && !/[A-Z]{2,}/.test(s) && /^\p{Nd}{1,3}\s*(?:x|×|[\p{L}\p{M}]{1,4})?$/u.test(s);
+  };
 
   let i = 0;
   while (i < lines.length) {
     const curr = lines[i];
     const next = lines[i + 1];
 
-    // Detect Markdown table header + separator row
     if (curr && next && curr.includes('|') && isSepRow(next)) {
-      i += 2; // Skip header & separator
+      i += 2;
       while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
         if (isSepRow(lines[i])) {
           i++;
           continue;
         }
-      const cells = lines[i]
+        const cells = lines[i]
           .trim()
           .replace(/^\|/, '')
           .replace(/\|$/, '')
@@ -397,7 +405,11 @@ function convertMarkdownTablesToBullets(input) {
           .filter((c) => c && !/^[-—–]+$/.test(c));
 
         if (cells.length === 4 && isShortQty(cells[1])) {
-          out.push(`• ${cells[0]} × ${cells[1]} — ${cells[3]}`);
+          if (cells[2] && cells[2] !== cells[3]) {
+            out.push(`• ${cells[0]} — ${cells[1]} × ${cells[2]} = ${cells[3]}`);
+          } else {
+            out.push(`• ${cells[0]} × ${cells[1]} — ${cells[3]}`);
+          }
         } else if (cells.length === 3 && isShortQty(cells[1])) {
           out.push(`• ${cells[0]} × ${cells[1]} — ${cells[2]}`);
         } else if (cells.length === 2) {
@@ -440,14 +452,19 @@ function sanitizeFinalReply(rawReply, committedOrder, storeCurrency) {
     .replace(/•?\s*Image\s*\d*:\s*https?:\/\/\S+/gi, '')
     .replace(/https?:\/\/[^\s]+supabase\.co\/storage\S+/gi, '')
     .replace(
-      /\s*\((?:customer_name|phone_number|delivery_address|product_quantity|product_id|key:\s*[^)]+|custom\s*field)\)/gi,
+      /\s*\((?:customer_name|phone_number|delivery_address|product_quantity|product_id|key:\s*[^)]+|custom\s*field|out_of_stock|in_stock|low_stock)\)/gi,
       ''
     )
-    .replace(/\bcf_([a-z0-9_]+)\b/gi, (_, fieldName) => fieldName.replace(/_/g, ' '));
+    .replace(/\bcf_([a-z0-9_]+)\b/gi, (_, fieldName) => fieldName.replace(/_/g, ' '))
+    .replace(/\b(?:out_of_stock|in_stock|low_stock)\b/gi, '')
+    .replace(/\s*\(\s*\)/g, '');
 
-  text = formatChatPlainText(text);
+  text = formatChatPlainText(text)
+    .replace(/(^|\n)([ \t]*(?:[•\-*]|\d+\.)?[ \t]*)custom\s*field\s+/gi, '$1$2')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 
-// Universal language-agnostic safety net: ensure confirmed reply ALWAYS includes order ID & grand total
   if (committedOrder) {
     const asciiNormalized = text
       .replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6))
@@ -492,10 +509,10 @@ export const handleCustomerMessage = async ({
   sandboxOrders = [],
   mockVipProfile = null,
 }) => {
+  let botConfig = preloadedBotConfig;
   try {
     if (!orgId) throw new Error('Tenant orgId is required for security isolation.');
 
-    let botConfig = preloadedBotConfig;
     if (!botConfig) {
       const { data } = await supabase
         .from('bot_configs')
@@ -541,8 +558,41 @@ export const handleCustomerMessage = async ({
     const cleanMsg = isImageOnly ? '' : rawMsg.replace('[Customer sent an image]', '').trim();
 
     // ─── PRE-LOOP DETERMINISTIC VISION SCAN (locks product_id immediately before LLM wakes up) ───
-    let visionMatchContext = '';
+let visionMatchContext = '';
     let base64ImagePayload = null;
+
+    // Resolve quoted customer photo on Swipe-to-Reply when not already matched to a catalog URL
+    if (!imageUrl && repliedToMessage?.image_url && !repliedToMessage?.matched_product) {
+      try {
+        const quotedScan = await describeProductImage(repliedToMessage.image_url);
+        if (quotedScan?.description) {
+          const quotedMatches = await searchStoreProducts({
+            orgId,
+            query: quotedScan.description,
+            matchCount: 2,
+            minSimilarity: 0.42,
+          });
+          if (quotedMatches.length > 0) {
+            const top = quotedMatches[0];
+            repliedToMessage = {
+              ...repliedToMessage,
+              matched_product: {
+                id: String(top.id),
+                name: top.name || top.title || 'Item',
+                price: Number(top.price || 0) || 0,
+                in_stock:
+                  String(top.stock_status || 'in_stock')
+                    .trim()
+                    .toLowerCase()
+                    .replace(/\s+/g, '_') !== 'out_of_stock',
+              },
+            };
+          }
+        }
+      } catch (qErr) {
+        console.warn('[aiAgentService] Quoted photo resolve warning:', qErr.message);
+      }
+    }
 
     if (imageUrl) {
       try {
@@ -556,11 +606,16 @@ export const handleCustomerMessage = async ({
             minSimilarity: 0.42,
           });
 
-          if (visualMatches.length > 0) {
+if (visualMatches.length > 0) {
             state.last_suggested_products = visualMatches.slice(0, 4).map((p) => ({
               id: String(p.id),
               name: p.name || p.title || 'Item',
               price: Number(p.price || 0) || 0,
+              in_stock:
+                String(p.stock_status || 'in_stock')
+                  .trim()
+                  .toLowerCase()
+                  .replace(/\s+/g, '_') !== 'out_of_stock',
             }));
             if (state.stage === 'IDLE') {
               state.stage = 'DISCOVERY';
@@ -632,11 +687,13 @@ ${matchesSummary}`;
 
     // Language-agnostic confirmation hint (0 extra tokens on ~95% of messages; never triggers on AWAITING_CONFIRMATION)
     let effectiveUserText = userTextPrompt;
-    const singleSuggested =
+   const singleSuggested =
       !imageUrl &&
+      !repliedToMessage &&
       state.stage !== 'AWAITING_CONFIRMATION' &&
       Array.isArray(state.last_suggested_products) &&
-      state.last_suggested_products.length === 1
+      state.last_suggested_products.length === 1 &&
+      state.last_suggested_products[0]?.in_stock !== false
         ? state.last_suggested_products[0]
         : null;
     const alreadyInCart =
@@ -773,10 +830,10 @@ ${matchesSummary}`;
       image_url: turnTracker.imagesToSend.length === 1 ? turnTracker.imagesToSend[0] : null,
       image_urls: turnTracker.imagesToSend.length > 1 ? turnTracker.imagesToSend : [],
     };
-  } catch (err) {
+} catch (err) {
     console.error('🔴 [aiAgentService] Critical Error:', err.message);
     return {
-      reply: 'We are experiencing high traffic right now. Connecting you to our support team.',
+      reply: 'Sorry, we are experiencing a temporary issue right now. A team member will be with you shortly.',
       updatedState: null,
       stateDirty: false,
       committedOrder: null,

@@ -56,7 +56,7 @@ export const getConversations = async (req, res) => {
       });
     }
 
-    // Fetch conversations and messages strictly by organization
+   // Fetch conversations and messages strictly by organization (messages sorted chronologically)
     const { data: conversations, error } = await supabase
       .from('conversations')
       .select(`
@@ -64,9 +64,22 @@ export const getConversations = async (req, res) => {
         messages (*)
       `)
       .eq('org_id', orgId)
-      .order('updated_at', { ascending: false });
+      .order('updated_at', { ascending: false })
+      .order('created_at', { ascending: true, referencedTable: 'messages' });
 
     if (error) throw error;
+
+    const sortedConversations = (conversations || []).map((conv) => ({
+      ...conv,
+      messages: Array.isArray(conv.messages)
+        ? [...conv.messages].sort((a, b) => {
+            const ta = a?.created_at ? Date.parse(a.created_at) : 0;
+            const tb = b?.created_at ? Date.parse(b.created_at) : 0;
+            if (ta !== tb) return ta - tb;
+            return String(a?.id || '').localeCompare(String(b?.id || ''));
+          })
+        : [],
+    }));
 
     const { data: botConfig } = await supabase
       .from('bot_configs')
@@ -79,8 +92,8 @@ export const getConversations = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: conversations || [],
-      conversations: conversations || [],
+      data: sortedConversations,
+      conversations: sortedConversations,
       store_ai_active: storeAiActive
     });
   } catch (error) {
@@ -602,21 +615,34 @@ export const toggleStorePause = async (req, res) => {
       .limit(1)
       .maybeSingle();
 
-    if (existing?.id) {
-      const { error: updateErr } = await supabase
+if (existing?.id) {
+      let { error: updateErr } = await supabase
         .from('bot_configs')
         .update({ is_active, updated_at: new Date().toISOString() })
         .eq('org_id', orgId);
 
+      if (updateErr && updateErr.message?.includes('updated_at')) {
+        ({ error: updateErr } = await supabase
+          .from('bot_configs')
+          .update({ is_active })
+          .eq('org_id', orgId));
+      }
+
       if (updateErr) throw updateErr;
     } else {
-      const { error: insertErr } = await supabase
+      let { error: insertErr } = await supabase
         .from('bot_configs')
         .insert({
           org_id: orgId,
           is_active,
           updated_at: new Date().toISOString()
         });
+
+      if (insertErr && insertErr.message?.includes('updated_at')) {
+        ({ error: insertErr } = await supabase
+          .from('bot_configs')
+          .insert({ org_id: orgId, is_active }));
+      }
 
       if (insertErr) throw insertErr;
     }

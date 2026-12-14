@@ -56,13 +56,6 @@ async function checkAndMarkProcessed(mid) {
   if (!mid) return false;
   const cleanMid = String(mid);
   try {
-    const { data } = await supabase
-      .from('processed_webhooks')
-      .select('mid')
-      .eq('mid', cleanMid)
-      .maybeSingle();
-    if (data) return true;
-
     const { error } = await supabase.from('processed_webhooks').insert({ mid: cleanMid });
     if (error) {
       if (error.code === '23505') return true;

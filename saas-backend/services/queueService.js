@@ -8,10 +8,17 @@ import {
 
 const VALID_PLATFORMS = ['whatsapp', 'messenger', 'instagram'];
 
-// Coalesces rapid bursts (e.g. IG photo + "do you have this?" sent 1s apart) into 1 LLM call
+// Coalesces rapid bursts into 1 LLM call (longer grace window for uncaptioned photos/audio)
 const INBOUND_BURST_WINDOW_MS = Math.min(
-  Math.max(Number(process.env.INBOUND_BURST_MS ?? 2500) || 0, 0),
+  Math.max(Number(process.env.INBOUND_BURST_MS ?? 3000) || 0, 0),
   10000
+);
+const INBOUND_MEDIA_BURST_WINDOW_MS = Math.min(
+  Math.max(
+    Number(process.env.INBOUND_MEDIA_BURST_MS ?? 4500) || INBOUND_BURST_WINDOW_MS,
+    INBOUND_BURST_WINDOW_MS
+  ),
+  12000
 );
 
 const PUSH_BURST_EVENT_LUA = `
@@ -137,6 +144,15 @@ export const enqueueInboundEvent = async ({
         '300'
       );
 
+   const trimmedTxt = String(messageText || '').trim();
+      const isUncaptionedMedia =
+        Boolean(imageUrl || audioUrl || audioMediaId) &&
+        (!trimmedTxt ||
+          trimmedTxt === '[Image]' ||
+          trimmedTxt === '[Customer sent an image]' ||
+          trimmedTxt === '[Voice message]');
+      const burstDelayMs = isUncaptionedMedia ? INBOUND_MEDIA_BURST_WINDOW_MS : INBOUND_BURST_WINDOW_MS;
+
       const job = await inboundQueue.add(
         `process-${platform}`,
         {
@@ -156,7 +172,7 @@ export const enqueueInboundEvent = async ({
           rawEvent: sanitizeRawEvent(rawEvent),
           receivedAt,
         },
-        { jobId, delay: INBOUND_BURST_WINDOW_MS }
+        { jobId, delay: burstDelayMs }
       );
 
       // Best-effort cancel superseded delayed job (safe even if already active/gone)
@@ -168,7 +184,7 @@ export const enqueueInboundEvent = async ({
       }
 
       console.log(
-        `[INBOUND BURST QUEUED] Job ID: ${job.id} | Delay: ${INBOUND_BURST_WINDOW_MS}ms | Platform: ${platform} | Sender: ${senderId}`
+        `[INBOUND BURST QUEUED] Job ID: ${job.id} | Delay: ${burstDelayMs}ms | Platform: ${platform} | Sender: ${senderId}`
       );
       return job;
     }
