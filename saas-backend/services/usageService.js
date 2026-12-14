@@ -3,13 +3,6 @@ import { supabase } from '../config/supabase.js';
 const DB_TIMEOUT_MS = 8000;
 const MAX_ATOMIC_RETRIES = 3;
 
-console.log('[USAGE DEBUG - DB QUERY RESULT]:', {
-      meta_plan: billing?.meta_plan || null,
-      meta_status: billing?.meta_status || null,
-      meta_customers_limit: billing?.meta_customers_limit ?? null,
-      meta_customers_used: billing?.meta_customers_used ?? null,
-      databaseError: billingErr || null,
-    });
 /**
  * Helper: Enforces a strict timeout on Supabase queries so a hanging DB connection
  * fails closed instead of hanging the worker indefinitely.
@@ -30,7 +23,7 @@ const withTimeout = async (promise, label = 'supabase_query') => {
 };
 
 /**
- * 1. 【entity-Shopify¦canonical_name=SHOPIFY】 Storefront Usage Tracking (1 message = 1 count)
+ * 1. Shopify Storefront Usage Tracking (1 message = 1 count)
  * Strictly Fail-Closed + Atomic Compare-And-Swap Increment
  */
 export const checkAndIncrementShopifyUsage = async (orgId) => {
@@ -50,7 +43,7 @@ export const checkAndIncrementShopifyUsage = async (orgId) => {
       );
 
       if (error || !billing) {
-        console.error('[【entity-SHOPIFY¦canonical_name=SHOPIFY】 USAGE BLOCKED]: Billing fetch failed or missing:', error?.message || 'no_record');
+        console.error('[SHOPIFY USAGE BLOCKED]: Billing fetch failed or missing:', error?.message || 'no_record');
         return { allowed: false, reason: error ? 'db_error' : 'inactive_plan' };
       }
 
@@ -67,7 +60,6 @@ export const checkAndIncrementShopifyUsage = async (orgId) => {
         return { allowed: false, reason: 'limit_reached' };
       }
 
-      // FIXED: NULL case - IS NULL er sathe LT ek sathe dio na, karon NULL < limit kokhono TRUE hoy na
       let updateQuery = supabase
         .from('billing_accounts')
         .update({
@@ -145,7 +137,6 @@ const atomicIncrementMetaCustomerQuota = async (orgId, initialBilling = null) =>
       return { allowed: false, reason: 'limit_reached' };
     }
 
-    // FIXED: NULL handling - IS NULL + LT ek sathe na
     let updateQuery = supabase
       .from('billing_accounts')
       .update({
@@ -183,7 +174,7 @@ const atomicIncrementMetaCustomerQuota = async (orgId, initialBilling = null) =>
 };
 
 /**
- * 2. 【entity-Meta¦canonical_name=Meta】 Channels Usage Tracking (Messenger, IG, WhatsApp)
+ * 2. Meta Channels Usage Tracking (Messenger, IG, WhatsApp)
  * Charges 1 customer credit per 20 messages per unique customer (Msg 1, 21, 41, 61...)
  * Strictly Fail-Closed + Atomic Increment
  */
@@ -202,14 +193,6 @@ export const checkAndIncrementMetaUsage = async (orgId, customerIdentifier) => {
         .maybeSingle(),
       'fetch_meta_billing'
     );
-
-    console.log('[USAGE DEBUG - DB QUERY RESULT]:', {
-      meta_plan: billing?.meta_plan || null,
-      meta_status: billing?.meta_status || null,
-      meta_customers_limit: billing?.meta_customers_limit ?? null,
-      meta_customers_used: billing?.meta_customers_used ?? null,
-      databaseError: billingErr || null,
-    });
 
     if (billingErr || !billing) {
       console.error('[USAGE ERROR]: Supabase billing query failed or no billing record found:', billingErr?.message || 'no_record');
@@ -290,8 +273,6 @@ export const checkAndIncrementMetaUsage = async (orgId, customerIdentifier) => {
         }
         didIncrementConversation = true;
       } else {
-        // FIXED: Conversation ekhane banabo na. inboundWorker banabe.
-        // Eita 1st message dhore shudhu quota charge korbo.
         didIncrementConversation = false;
       }
 
