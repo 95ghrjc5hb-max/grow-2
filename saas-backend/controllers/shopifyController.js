@@ -4,7 +4,8 @@ import { supabase } from '../config/supabase.js';
 import { redisConnection } from '../config/queue.js';
 import { handleCustomerMessage, transcribeAudioWithGroq } from '../services/aiAgentService.js';
 import { generateEmbedding, buildProductEmbeddingText } from '../services/ragService.js';
-import { checkAndIncrementShopifyUsage } from '../services/usageService.js';
+import { checkAndIncrementShopifyUsage, refundShopifyUsage } from '../services/usageService.js';
+import { sendSubscriptionEventEmail } from '../services/emailService.js';
 import * as shopifyService from '../services/shopifyService.js';
 import { encryptToken } from '../utils/tokenCrypto.js';
 
@@ -609,20 +610,10 @@ export const handleStorefrontChat = async (req, res) => {
         reply: 'This store has not configured the AI Assistant yet. Please connect your store from the Grow Dashboard.'
       });
     }
-
     const targetOrgId = integ.org_id;
 
-    // Check & Increment Shopify Message Usage Limit
-    const usage = await checkAndIncrementShopifyUsage(targetOrgId);
-    if (!usage.allowed) {
-      return res.status(200).json({
-        success: true,
-        reply: 'This store has reached its AI message limit for the current billing cycle. Please upgrade your plan.',
-        handover: true
-      });
-    }
-
     // Unified Inbox Integration (Sync Visitor & Conversation with draft_order state)
+
     const visitorId = String(session_id || req.ip || `shopify_guest_${Date.now()}`).slice(0, 128);
     const displayName = String(customer_name || `Shopify Visitor (${visitorId.slice(-4)})`).slice(0, 100);
 
@@ -707,7 +698,7 @@ export const handleStorefrontChat = async (req, res) => {
       }
     }
 
-    if ((botConfig && botConfig.is_active === false) || (conv && conv.ai_active === false)) {
+        if ((botConfig && botConfig.is_active === false) || (conv && conv.ai_active === false)) {
       return res.status(200).json({
         conversation_id: conv?.id || null,
         success: true,
@@ -716,7 +707,24 @@ export const handleStorefrontChat = async (req, res) => {
       });
     }
 
-// Load lightweight store catalog (excludes heavy pgvector embedding column)
+    // Check & Increment Shopify Message Usage Limit (after pause guard so paused chats never burn credits)
+    const usage = await checkAndIncrementShopifyUsage(targetOrgId, {
+      conversationId: conv?.id || null
+    });
+    if (!usage.allowed) {
+      // Customer message is already saved in Unified Inbox; merchant is notified via email (once per cycle).
+      // Never leak internal SaaS billing/upgrade messages to storefront shoppers.
+      console.log(`[SHOPIFY AI BLOCKED] Org ${targetOrgId} skipped AI reply (${usage.reason})`);
+      return res.status(200).json({
+        conversation_id: conv?.id || null,
+        success: true,
+        reply: null,
+        handover: true
+      });
+    }
+
+    // Load lightweight store catalog (excludes heavy pgvector embedding column)
+
     const { data: products } = await supabase
       .from('products')
       .select('id, org_id, name, price, description, stock_status, image_url, shopify_product_id')
@@ -786,20 +794,45 @@ export const handleStorefrontChat = async (req, res) => {
       if (!convPendingErr && convPendingRow) activePendingOrder = convPendingRow;
     }
 
-    const aiResponse = await handleCustomerMessage({
-      customerMessage: effectiveMessage,
-      orgId: targetOrgId,
-      conversationId: conv?.id || null,
-      platform: 'shopify',
-      senderId: visitorId,
-      customerName: conv?.customer_name || displayName,
-      storeProducts: products || [],
-      conversationHistory: finalHistory,
-      imageUrl: image || null,
-      draftOrder: rawConvDraft,
-      activePendingOrder,
-      botConfig: botConfig || null
-    });
+       let aiResponse = null;
+    try {
+      aiResponse = await handleCustomerMessage({
+        customerMessage: effectiveMessage,
+        orgId: targetOrgId,
+        conversationId: conv?.id || null,
+        platform: 'shopify',
+        senderId: visitorId,
+        customerName: conv?.customer_name || displayName,
+        storeProducts: products || [],
+        conversationHistory: finalHistory,
+        imageUrl: image || null,
+        draftOrder: rawConvDraft,
+        activePendingOrder,
+        botConfig: botConfig || null
+      });
+    } catch (aiErr) {
+      console.error('[shopifyController] AI execution failed, refunding quota:', aiErr.message);
+      await refundShopifyUsage(targetOrgId, {
+        reason: 'ai_exception',
+        conversationId: conv?.id || null
+      });
+      throw aiErr;
+    }
+
+    const aiFailedGracefully =
+      !aiResponse ||
+      aiResponse.error === true ||
+      (typeof aiResponse === 'object' &&
+        typeof aiResponse.reply === 'string' &&
+        aiResponse.reply.includes('experiencing a temporary issue right now'));
+
+    if (aiFailedGracefully) {
+      await refundShopifyUsage(targetOrgId, {
+        reason: 'ai_fallback_error',
+        conversationId: conv?.id || null
+      });
+    }
+
 
     // Persist updated Stateful Hybrid Agent state
     if (conv?.id && aiResponse?.stateDirty && aiResponse.updatedState && typeof aiResponse.updatedState === 'object') {
@@ -1092,7 +1125,7 @@ export const handleShopifyBillingCallback = async (req, res) => {
     const nowIso = new Date().toISOString();
     let dbError;
 
-    if (existingBilling) {
+      if (existingBilling) {
       const { error } = await supabase
         .from('billing_accounts')
         .update({
@@ -1101,6 +1134,8 @@ export const handleShopifyBillingCallback = async (req, res) => {
           shopify_charge_id: cleanChargeId,
           shopify_messages_limit: planConfig.limit,
           shopify_messages_used: 0,
+          shopify_alert_80_sent_at: null,
+          shopify_alert_100_sent_at: null,
           updated_at: nowIso
         })
         .eq('org_id', workspaceId);
@@ -1118,6 +1153,8 @@ export const handleShopifyBillingCallback = async (req, res) => {
         shopify_charge_id: cleanChargeId,
         shopify_messages_limit: planConfig.limit,
         shopify_messages_used: 0,
+        shopify_alert_80_sent_at: null,
+        shopify_alert_100_sent_at: null,
         updated_at: nowIso
       });
       dbError = error;
@@ -1128,8 +1165,20 @@ export const handleShopifyBillingCallback = async (req, res) => {
       return res.redirect(`${frontendUrl}/settings?billing=error`);
     }
 
+    // Fire-and-forget subscription confirmation email via Resend
+    sendSubscriptionEventEmail({
+      orgId: workspaceId,
+      eventType: 'activated',
+      product: 'shopify',
+      plan: planConfig.name,
+      limit: planConfig.limit
+    }).catch((err) => {
+      console.warn('[Shopify Billing Email Warn]:', err.message);
+    });
+
     console.log(`[Shopify Billing] Verified & upgraded org ${workspaceId} to ${planConfig.name}`);
     return res.redirect(`${frontendUrl}/settings?billing=success`);
+
   } catch (error) {
     console.error('[Shopify Billing Callback] Fatal Error:', error.message);
     return res.redirect(`${frontendUrl}/settings?billing=failed`);

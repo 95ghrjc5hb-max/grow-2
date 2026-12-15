@@ -8,9 +8,14 @@ import {
   cancelAbandonedCartFollowup,
 } from '../services/queueService.js';
 import { handleCustomerMessage, transcribeAudioWithGroq } from '../services/aiAgentService.js';
-import { checkAndIncrementMetaUsage } from '../services/usageService.js';
+import { checkAndIncrementMetaUsage, refundMetaUsage } from '../services/usageService.js';
 import { getNotificationSettings } from '../services/settingsService.js';
-import { createShopifyOrder } from '../services/shopifyService.js';
+import {
+  createShopifyOrder,
+  getValidShopifyAccessToken,
+  normalizeShopifyDomain,
+} from '../services/shopifyService.js';
+
 import { redisConnection, redisWorkerConnection } from '../config/queue.js';
 
 // --- Helper: 0-second Per-Conversation Redis Lock (prevents parallel race conditions on same user) ---
@@ -161,7 +166,7 @@ if (conv) {
   }
 };
 
-// --- Helper: Sync Order to Shopify (Reads from credentials JSONB) ---
+// --- Helper: Sync Order to Shopify (Auto-refreshes expiring Shopify offline token) ---
 const syncOrderToShopify = async (orgId, orderData) => {
   try {
     const { data: shopifyInt } = await supabase
@@ -177,13 +182,13 @@ const syncOrderToShopify = async (orgId, orderData) => {
     }
 
     const creds = shopifyInt.credentials || {};
-    const rawAccessToken = shopifyInt.access_token || creds.access_token || creds.accessToken;
-    const accessToken = rawAccessToken ? decryptToken(rawAccessToken) : null;
-    const shopDomain =
+    const rawDomain =
+      shopifyInt.page_id ||
       creds.shop_domain ||
       creds.shopDomain ||
-      creds.shop ||
-      shopifyInt.page_id;
+      creds.shop;
+    const shopDomain = normalizeShopifyDomain(rawDomain) || rawDomain;
+    const accessToken = await getValidShopifyAccessToken(shopifyInt);
 
     if (shopDomain && accessToken) {
       await createShopifyOrder(shopDomain, accessToken, orderData);
@@ -192,6 +197,7 @@ const syncOrderToShopify = async (orgId, orderData) => {
     console.warn('[SHOPIFY SYNC WARNING]:', err.message);
   }
 };
+
 
 // --- Helper: Persist Incoming Customer Image to Supabase Storage (Permanent Public URL) ---
 const persistInboundImage = async (orgId, integrationId, platform, rawImageUrl) => {
@@ -727,7 +733,7 @@ const { data: products } = await supabase
         if (!convPendingErr && convPendingRow) activePendingOrder = convPendingRow;
       }
 
-      // 10. Check Usage Limits & Invoke Stateful Hybrid AI Agent
+            // 10. Check Usage Limits & Invoke Stateful Hybrid AI Agent
       let usage = { allowed: true };
       try {
         usage = await checkAndIncrementMetaUsage(orgId, senderId);
@@ -765,6 +771,7 @@ const { data: products } = await supabase
           botConfig: botConfig || null,
         });
       }
+
 
       if (Array.isArray(aiResponse?.toolTrace) && aiResponse.toolTrace.length > 0) {
         console.log(
@@ -881,15 +888,16 @@ const { data: products } = await supabase
             ? { type: 'text', text: { body: replyText } }
             : { text: replyText };
 
-        const savedMsg = await insertMessageSafe({
+            const savedMsg = await insertMessageSafe({
           conversation_id: conv.id,
           org_id: orgId,
           sender: 'bot',
           content: replyText,
           image_url: null,
-        status: 'queued',
-          created_at: new Date(Date.now() + (i + 1) * 50).toISOString(),
+          status: 'queued',
+          created_at: new Date().toISOString(),
         });
+
 
         await enqueueOutboundMessage({
           platform,
@@ -923,7 +931,7 @@ const { data: products } = await supabase
                 },
               };
 
-        const savedImgMsg = await insertMessageSafe({
+               const savedImgMsg = await insertMessageSafe({
           conversation_id: conv.id,
           org_id: orgId,
           sender: 'bot',
@@ -932,8 +940,9 @@ const { data: products } = await supabase
           media_url: cleanUrl,
           media_type: 'image',
           status: 'queued',
-          created_at: new Date().toISOString(),
+          created_at: new Date(Date.now() + (i + 1) * 50).toISOString(),
         });
+
 
         await enqueueOutboundMessage({
           platform,

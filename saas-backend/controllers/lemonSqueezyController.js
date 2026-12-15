@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { createLemonSqueezyCheckout } from '../services/lemonSqueezyService.js';
+import { sendSubscriptionEventEmail } from '../services/emailService.js';
 import { supabase } from '../config/supabase.js';
+
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -146,21 +148,29 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             return res.status(200).json({ success: true, message: 'Event ignored.' });
         }
 
-        // 2. Extract metadata & IDs
+        // 2. Extract metadata & IDs (correctly distinguishes subscription vs invoice vs order payloads)
         const customData = event?.meta?.custom_data || {};
         const attrs = event?.data?.attributes || {};
+        const resourceType = String(event?.data?.type || '').toLowerCase();
         let workspaceId = customData.workspace_id || customData.org_id || null;
-        const subscriptionId = event?.data?.id ? String(event.data.id) : null;
+
+        const subscriptionId = attrs.subscription_id
+            ? String(attrs.subscription_id)
+            : resourceType === 'subscriptions' && event?.data?.id
+                ? String(event.data.id)
+                : null;
+
         const orderId = String(
             attrs.order_id ||
             attrs.first_subscription_item?.order_id ||
             attrs.order_number ||
+            (resourceType === 'orders' && event?.data?.id ? event.data.id : '') ||
             ''
         );
         const renewsAt = attrs.renews_at || null;
         const rawStatus = String(attrs.status || 'active').toLowerCase();
 
-        // 3. Fallback: Lookup via subscription ID on recurring events
+        // 3. Fallback: Lookup via subscription ID on recurring / invoice events
         if (!workspaceId && subscriptionId) {
             const { data: existingAccount } = await supabase
                 .from('billing_accounts')
@@ -179,7 +189,14 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             return res.status(200).json({ success: true, message: 'No valid target workspace identified.' });
         }
 
-        // 4. Authoritative Plan & Limit Resolution (Prefer variant_id over custom_data)
+        // Load existing billing row first so invoice events without variant_id never downgrade existing plan
+        const { data: existingRecord } = await supabase
+            .from('billing_accounts')
+            .select('id, meta_plan, meta_customers_limit, meta_subscription_id, meta_payment_id, meta_renews_at')
+            .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
+            .maybeSingle();
+
+        // 4. Authoritative Plan & Limit Resolution (Prefer variant_id; preserve existing plan if invoice omits it)
         const eventVariantId = String(
             attrs.variant_id ||
             attrs.first_order_item?.variant_id ||
@@ -187,8 +204,9 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             ''
         );
 
-        let targetPlan = attrs.product_name || customData.plan_name || 'Grow Pro';
-        let targetLimit = 500;
+        const explicitPlanName = attrs.product_name || customData.plan_name || null;
+        let targetPlan = existingRecord?.meta_plan || 'Grow Pro';
+        let targetLimit = Number(existingRecord?.meta_customers_limit) || 500;
 
         if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_UNLIMITED_VARIANT_ID)) {
             targetPlan = 'Grow Unlimited';
@@ -199,61 +217,92 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
         } else if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_PRO_VARIANT_ID)) {
             targetPlan = 'Grow Pro';
             targetLimit = 500;
-        } else {
-            const normalizedPlan = String(targetPlan).toLowerCase();
+        } else if (explicitPlanName) {
+            targetPlan = explicitPlanName;
+            const normalizedPlan = String(explicitPlanName).toLowerCase();
             if (normalizedPlan.includes('unlimited')) {
                 targetLimit = 5000;
             } else if (normalizedPlan.includes('premium')) {
                 targetLimit = 1200;
+            } else if (normalizedPlan.includes('pro')) {
+                targetLimit = 500;
             }
         }
 
-        // 5. Strict Status Normalization
-        let targetStatus = 'active';
-        if (['paid', 'active', 'on_trial', 'trialing'].includes(rawStatus)) {
-            targetStatus = 'active';
-        } else if (
-            eventName === 'subscription_cancelled' ||
+              // 5. Strict Status Normalization (preserve paid access until ends_at; downgrade to active Free on expiry)
+        const endsAt = attrs.ends_at || null;
+
+        const isExpiredEvent =
             eventName === 'subscription_expired' ||
-            rawStatus === 'cancelled' ||
-            rawStatus === 'expired'
-        ) {
+            rawStatus === 'expired';
+
+        const isCancelledGraceEvent =
+            !isExpiredEvent &&
+            (eventName === 'subscription_cancelled' || rawStatus === 'cancelled');
+
+        const isPaymentFailedEvent =
+            !isExpiredEvent &&
+            (eventName === 'subscription_payment_failed' ||
+                rawStatus === 'past_due' ||
+                rawStatus === 'unpaid');
+
+        let targetStatus = 'active';
+        if (isExpiredEvent) {
             targetPlan = 'Grow Free';
-            targetStatus = 'canceled';
-            targetLimit = 50;
-        } else if (
-            eventName === 'subscription_payment_failed' ||
-            rawStatus === 'past_due' ||
-            rawStatus === 'unpaid'
-        ) {
+            targetStatus = 'active';
+            targetLimit = 10;
+        } else if (isPaymentFailedEvent) {
             targetStatus = 'past_due';
+        } else if (isCancelledGraceEvent || ['paid', 'active', 'on_trial', 'trialing'].includes(rawStatus)) {
+            targetStatus = 'active';
+        }
+
+        const nowIso = new Date().toISOString();
+        let effectiveRenewsAt = renewsAt || existingRecord?.meta_renews_at || null;
+
+        if (isExpiredEvent) {
+            effectiveRenewsAt = null;
+        } else if (isCancelledGraceEvent) {
+            // Keep paid access until ends_at; RPC 48h expiry guard auto-stops if subscription_expired is missed
+            effectiveRenewsAt = endsAt || effectiveRenewsAt;
+        } else if (eventName === 'subscription_payment_success' && targetStatus === 'active' && !renewsAt) {
+            // subscription-invoices payload omits renews_at; push safe floor forward until subscription_updated arrives
+            effectiveRenewsAt = new Date(Date.now() + 32 * 24 * 60 * 60 * 1000).toISOString();
         }
 
         const updatePayload = {
             meta_plan: targetPlan,
             meta_status: targetStatus,
             meta_customers_limit: targetLimit,
-            meta_subscription_id: subscriptionId || '',
-            meta_payment_id: orderId || '',
-            meta_renews_at: renewsAt,
-            updated_at: new Date().toISOString()
+            meta_subscription_id: subscriptionId || existingRecord?.meta_subscription_id || '',
+            meta_payment_id: orderId || existingRecord?.meta_payment_id || '',
+            meta_renews_at: effectiveRenewsAt,
+            updated_at: nowIso
         };
 
-        if (
-            eventName === 'subscription_payment_success' ||
-            eventName === 'subscription_created' ||
-            eventName === 'order_created'
-        ) {
+        const isNewCycleEvent =
+            targetStatus === 'active' &&
+            (eventName === 'subscription_payment_success' ||
+                eventName === 'subscription_created' ||
+                eventName === 'order_created');
+
+        const isLimitUpgrade =
+            targetStatus === 'active' &&
+            Boolean(existingRecord) &&
+            targetLimit > (Number(existingRecord.meta_customers_limit) || 0);
+
+        if (isNewCycleEvent || isExpiredEvent) {
             updatePayload.meta_customers_used = 0;
+            updatePayload.billing_cycle_start = nowIso;
+            updatePayload.meta_alert_80_sent_at = null;
+            updatePayload.meta_alert_100_sent_at = null;
+        } else if (isLimitUpgrade) {
+            updatePayload.meta_alert_80_sent_at = null;
+            updatePayload.meta_alert_100_sent_at = null;
         }
 
-        // 6. Database Upsert/Update
-        const { data: existingRecord } = await supabase
-            .from('billing_accounts')
-            .select('id')
-            .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
-            .maybeSingle();
 
+        // 6. Database Upsert/Update
         let dbResult;
         if (existingRecord) {
             dbResult = await supabase
@@ -275,6 +324,34 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
         if (dbResult.error) {
             console.error('[Supabase DB Error] Failed to update billing accounts:', dbResult.error.message);
             return res.status(500).json({ success: false, error: 'Database update failed.' });
+        }
+
+        // 7. Fire-and-forget Resend subscription lifecycle emails (deduped so initial signup sends 1 email)
+        let emailEventType = null;
+        if (eventName === 'subscription_created' && targetStatus === 'active') {
+            emailEventType = 'activated';
+        } else if (
+            eventName === 'subscription_payment_success' &&
+            String(attrs.billing_reason || '').toLowerCase() === 'renewal'
+        ) {
+            emailEventType = 'renewed';
+        } else if (eventName === 'subscription_payment_failed') {
+            emailEventType = 'payment_failed';
+        } else if (eventName === 'subscription_cancelled' || eventName === 'subscription_expired') {
+            emailEventType = 'canceled';
+        }
+
+        if (emailEventType) {
+            sendSubscriptionEventEmail({
+                orgId: workspaceId,
+                eventType: emailEventType,
+                product: 'meta',
+                plan: targetPlan,
+                limit: targetLimit,
+                renewsAt: effectiveRenewsAt
+            }).catch((emailErr) => {
+                console.warn('[Lemon Squeezy Email Warn]:', emailErr.message);
+            });
         }
 
         console.log(`[Success] Billing updated for workspace: ${workspaceId} | Status: ${targetStatus} | Plan: ${targetPlan}`);
