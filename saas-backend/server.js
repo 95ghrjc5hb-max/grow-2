@@ -364,18 +364,24 @@ const httpServer = app.listen(PORT, async () => {
   console.log(`🚀 [CORE] Dedicated Independent Server processing core live on port ${PORT}`);
   console.log(`🛡  [SECURITY] Strict CORS, Helmet & Rate Limiting Active`);
 
-  if (process.env.RUN_WORKERS !== 'false') {
+   if (process.env.RUN_WORKERS !== 'false') {
     try {
-      const [outboundMod, inboundMod, abandonedMod] = await Promise.all([
+      const [outboundMod, inboundMod, abandonedMod, billingSyncMod] = await Promise.all([
         import('./workers/outboundWorker.js'),
         import('./workers/inboundWorker.js'),
         import('./workers/abandonedCartWorker.js'),
+        import('./workers/billingSyncWorker.js'),
       ]);
       embeddedWorkers = [
         outboundMod.outboundWorker || outboundMod.default,
         inboundMod.inboundWorker || inboundMod.default,
         abandonedMod.abandonedCartWorker || abandonedMod.default,
+        billingSyncMod.billingSyncWorker || billingSyncMod.default,
       ].filter((w) => w && typeof w.close === 'function');
+
+      if (typeof billingSyncMod.scheduleBillingSyncJob === 'function') {
+        await billingSyncMod.scheduleBillingSyncJob();
+      }
 
       const queueNames = embeddedWorkers.map((w) => w.name).filter(Boolean);
       console.log(
@@ -385,6 +391,7 @@ const httpServer = app.listen(PORT, async () => {
       console.error('🔴 [WORKERS] Failed to start embedded workers:', err.message);
     }
   } else {
+
     console.log(
       '⚡ [CORE] API-only mode active (RUN_WORKERS=false) — BullMQ handled by dedicated Worker service'
     );

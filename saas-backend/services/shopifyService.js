@@ -213,12 +213,13 @@ export const createShopifySubscription = async (
   const plainToken = resolvePlainToken(accessToken);
   const isTestMode = process.env.SHOPIFY_BILLING_TEST_MODE === 'true';
 
-  const query = `
+    const query = `
     mutation AppSubscriptionCreate($name: String!, $returnUrl: URL!, $price: Decimal!, $test: Boolean) {
       appSubscriptionCreate(
         name: $name
         returnUrl: $returnUrl
         test: $test
+        replacementBehavior: APPLY_IMMEDIATELY
         lineItems: [
           {
             plan: {
@@ -230,6 +231,7 @@ export const createShopifySubscription = async (
           }
         ]
       ) {
+
         userErrors {
           field
           message
@@ -295,10 +297,13 @@ export const verifyShopifySubscriptionCharge = async (shopDomain, accessToken, c
           name
           status
           test
+          createdAt
+          currentPeriodEnd
           lineItems {
             plan {
               pricingDetails {
                 ... on AppRecurringPricing {
+                  interval
                   price {
                     amount
                     currencyCode
@@ -334,18 +339,24 @@ export const verifyShopifySubscriptionCharge = async (shopDomain, accessToken, c
   const node = response.data?.data?.node;
   if (!node) return null;
 
-  const amountRaw = node.lineItems?.[0]?.plan?.pricingDetails?.price?.amount;
-  const currencyCode = node.lineItems?.[0]?.plan?.pricingDetails?.price?.currencyCode || 'USD';
+  const pricing = node.lineItems?.[0]?.plan?.pricingDetails || {};
+  const amountRaw = pricing?.price?.amount;
+  const currencyCode = pricing?.price?.currencyCode || 'USD';
 
   return {
     id: node.id,
+    numericId: cleanChargeId,
     name: node.name,
     status: node.status,
     test: Boolean(node.test),
+    createdAt: node.createdAt || null,
+    currentPeriodEnd: node.currentPeriodEnd || null,
+    interval: pricing?.interval || 'EVERY_30_DAYS',
     amount: amountRaw !== undefined ? Number(amountRaw) : -1,
     currencyCode
   };
 };
+
 
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000; // Refresh 5 mins before expiry
 
@@ -437,4 +448,75 @@ export const getValidShopifyAccessToken = async (integration) => {
   }
 
   return encryptedNewAccessToken;
+};
+
+// 7. Fetch Current Active App Subscriptions for a Store (used by monthly sync worker)
+export const getActiveShopifySubscriptions = async (shopDomain, accessToken) => {
+  const cleanShop = assertValidShopDomain(shopDomain);
+  const plainToken = resolvePlainToken(accessToken);
+
+  const query = `
+    query CurrentAppSubscriptions {
+      currentAppInstallation {
+        activeSubscriptions {
+          id
+          name
+          status
+          test
+          createdAt
+          currentPeriodEnd
+          lineItems {
+            plan {
+              pricingDetails {
+                ... on AppRecurringPricing {
+                  interval
+                  price {
+                    amount
+                    currencyCode
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const response = await axios.post(
+    `https://${cleanShop}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`,
+    { query },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': plainToken
+      },
+      timeout: SHOPIFY_TIMEOUT_MS
+    }
+  );
+
+  if (response.data?.errors?.length > 0) {
+    throw new Error(response.data.errors[0].message || 'Shopify GraphQL subscription query error.');
+  }
+
+  const subs = response.data?.data?.currentAppInstallation?.activeSubscriptions || [];
+  return subs.map((node) => {
+    const pricing = node.lineItems?.[0]?.plan?.pricingDetails || {};
+    const amountRaw = pricing?.price?.amount;
+    const idStr = String(node.id || '');
+    const numericId = idStr.includes('/') ? idStr.split('/').pop() : idStr;
+
+    return {
+      id: node.id,
+      numericId: /^\d+$/.test(numericId) ? numericId : null,
+      name: node.name,
+      status: node.status,
+      test: Boolean(node.test),
+      createdAt: node.createdAt || null,
+      currentPeriodEnd: node.currentPeriodEnd || null,
+      interval: pricing?.interval || 'EVERY_30_DAYS',
+      amount: amountRaw !== undefined ? Number(amountRaw) : -1,
+      currencyCode: pricing?.price?.currencyCode || 'USD'
+    };
+  });
 };

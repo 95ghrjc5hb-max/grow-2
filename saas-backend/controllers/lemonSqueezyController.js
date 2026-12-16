@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { createLemonSqueezyCheckout } from '../services/lemonSqueezyService.js';
+import {
+    createLemonSqueezyCheckout,
+    getLemonSqueezySubscription,
+    cancelLemonSqueezySubscription
+} from '../services/lemonSqueezyService.js';
 import { sendSubscriptionEventEmail } from '../services/emailService.js';
 import { supabase } from '../config/supabase.js';
 
@@ -119,6 +123,72 @@ export const createCheckoutSession = async (req, res) => {
         });
     }
 };
+export const createCustomerPortalSession = async (req, res) => {
+    try {
+        let activeWorkspaceId = req.orgId || req.user?.org_id || null;
+
+        if (!activeWorkspaceId && req.user?.id) {
+            const { data: member } = await supabase
+                .from('organization_members')
+                .select('org_id')
+                .eq('user_id', req.user.id)
+                .order('created_at', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+            activeWorkspaceId = member?.org_id || null;
+        }
+
+        if (!activeWorkspaceId || !UUID_REGEX.test(activeWorkspaceId)) {
+            return res.status(401).json({
+                success: false,
+                error: 'Unauthorized: Valid workspace not found.'
+            });
+        }
+
+        const { data: billing } = await supabase
+            .from('billing_accounts')
+            .select('meta_subscription_id, meta_status')
+            .or(`org_id.eq.${activeWorkspaceId},workspace_id.eq.${activeWorkspaceId}`)
+            .maybeSingle();
+
+        const subscriptionId = billing?.meta_subscription_id
+            ? String(billing.meta_subscription_id).trim()
+            : '';
+
+        if (!subscriptionId) {
+            return res.status(404).json({
+                success: false,
+                error: 'No Lemon Squeezy subscription found for this workspace.'
+            });
+        }
+
+        const liveSub = await getLemonSqueezySubscription(subscriptionId);
+        const intent = String(req.body?.intent || '').trim().toLowerCase();
+        const portalUrl = liveSub?.customerPortalUrl || liveSub?.updatePaymentMethodUrl || null;
+        const updatePaymentUrl = liveSub?.updatePaymentMethodUrl || liveSub?.customerPortalUrl || null;
+        const targetUrl = intent === 'update_payment' ? updatePaymentUrl : portalUrl;
+
+        if (!targetUrl) {
+            return res.status(502).json({
+                success: false,
+                error: 'Unable to retrieve billing portal URL from Lemon Squeezy right now.'
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            url: targetUrl,
+            portalUrl,
+            updatePaymentUrl
+        });
+    } catch (error) {
+        console.error('[Lemon Squeezy Customer Portal Error]:', error.message);
+        return res.status(500).json({
+            success: false,
+            error: 'Internal server error.'
+        });
+    }
+};
 
 // LEMON SQUEEZY WEBHOOK HANDLER (ENTERPRISE HMAC-VERIFIED)
 export const handleLemonSqueezyWebhook = async (req, res) => {
@@ -167,7 +237,8 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             (resourceType === 'orders' && event?.data?.id ? event.data.id : '') ||
             ''
         );
-        const renewsAt = attrs.renews_at || null;
+        let renewsAt = attrs.renews_at || null;
+        let endsAt = attrs.ends_at || null;
         const rawStatus = String(attrs.status || 'active').toLowerCase();
 
         // 3. Fallback: Lookup via subscription ID on recurring / invoice events
@@ -189,28 +260,67 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             return res.status(200).json({ success: true, message: 'No valid target workspace identified.' });
         }
 
-        // Load existing billing row first so invoice events without variant_id never downgrade existing plan
+        // Load existing billing row first
         const { data: existingRecord } = await supabase
             .from('billing_accounts')
-            .select('id, meta_plan, meta_customers_limit, meta_subscription_id, meta_payment_id, meta_renews_at')
+            .select('id, meta_plan, meta_status, meta_customers_limit, meta_subscription_id, meta_payment_id, meta_renews_at')
             .or(`org_id.eq.${workspaceId},workspace_id.eq.${workspaceId}`)
             .maybeSingle();
 
-        // 4. Authoritative Plan & Limit Resolution (Prefer variant_id; preserve existing plan if invoice omits it)
-        const eventVariantId = String(
+        const currentSubId = existingRecord?.meta_subscription_id
+            ? String(existingRecord.meta_subscription_id).trim()
+            : '';
+        const currentStatus = String(existingRecord?.meta_status || '').toLowerCase();
+
+        // 3B. STALE SUBSCRIPTION GUARD:
+        // When a merchant renews/upgrades mid-month, we auto-cancel their previous subscription.
+        // Ignore delayed cancelled/expired/updated/failed webhooks arriving for that superseded ID.
+        const isLifecycleMutationEvent = [
+            'subscription_updated',
+            'subscription_payment_failed',
+            'subscription_cancelled',
+            'subscription_expired'
+        ].includes(eventName);
+
+        if (
+            isLifecycleMutationEvent &&
+            subscriptionId &&
+            currentSubId &&
+            currentSubId !== subscriptionId &&
+            currentStatus === 'active'
+        ) {
+            console.log(
+                `[Lemon Squeezy Webhook] Ignoring stale ${eventName} for superseded sub ${subscriptionId} (active sub is ${currentSubId}).`
+            );
+            return res.status(200).json({ success: true, message: 'Stale subscription event ignored.' });
+        }
+
+        // 4. Authoritative Plan & Limit Resolution
+        // For invoice events (subscription_payment_success) that omit variant_id / renews_at, fetch live subscription
+        let eventVariantId = String(
             attrs.variant_id ||
             attrs.first_order_item?.variant_id ||
             attrs.first_subscription_item?.variant_id ||
             ''
         );
+        let explicitPlanName = attrs.product_name || customData.plan_name || null;
 
-        const explicitPlanName = attrs.product_name || customData.plan_name || null;
+        if (eventName === 'subscription_payment_success' && subscriptionId && (!renewsAt || !eventVariantId)) {
+            const liveSub = await getLemonSqueezySubscription(subscriptionId);
+            if (liveSub) {
+                if (!renewsAt && liveSub.renewsAt) renewsAt = liveSub.renewsAt;
+                if (!endsAt && liveSub.endsAt) endsAt = liveSub.endsAt;
+                if (!eventVariantId && liveSub.variantId) eventVariantId = liveSub.variantId;
+                if (!explicitPlanName && liveSub.productName) explicitPlanName = liveSub.productName;
+            }
+        }
+
         let targetPlan = existingRecord?.meta_plan || 'Grow Pro';
         let targetLimit = Number(existingRecord?.meta_customers_limit) || 500;
 
-        if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_UNLIMITED_VARIANT_ID)) {
+              if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_UNLIMITED_VARIANT_ID)) {
             targetPlan = 'Grow Unlimited';
-            targetLimit = 5000;
+            targetLimit = 3000;
         } else if (eventVariantId && eventVariantId === String(process.env.LEMON_SQUEEZY_PREMIUM_VARIANT_ID)) {
             targetPlan = 'Grow Premium';
             targetLimit = 1200;
@@ -221,17 +331,16 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             targetPlan = explicitPlanName;
             const normalizedPlan = String(explicitPlanName).toLowerCase();
             if (normalizedPlan.includes('unlimited')) {
-                targetLimit = 5000;
+                targetLimit = 3000;
             } else if (normalizedPlan.includes('premium')) {
+
                 targetLimit = 1200;
             } else if (normalizedPlan.includes('pro')) {
                 targetLimit = 500;
             }
         }
 
-              // 5. Strict Status Normalization (preserve paid access until ends_at; downgrade to active Free on expiry)
-        const endsAt = attrs.ends_at || null;
-
+        // 5. Strict Status Normalization (One-time trial rule: expired pauses AI; renew reactivates)
         const isExpiredEvent =
             eventName === 'subscription_expired' ||
             rawStatus === 'expired';
@@ -248,9 +357,8 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
 
         let targetStatus = 'active';
         if (isExpiredEvent) {
-            targetPlan = 'Grow Free';
-            targetStatus = 'active';
-            targetLimit = 10;
+            // Paid period fully ended: pause AI until merchant renews any plan (no fresh free trial)
+            targetStatus = 'expired';
         } else if (isPaymentFailedEvent) {
             targetStatus = 'past_due';
         } else if (isCancelledGraceEvent || ['paid', 'active', 'on_trial', 'trialing'].includes(rawStatus)) {
@@ -266,7 +374,7 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             // Keep paid access until ends_at; RPC 48h expiry guard auto-stops if subscription_expired is missed
             effectiveRenewsAt = endsAt || effectiveRenewsAt;
         } else if (eventName === 'subscription_payment_success' && targetStatus === 'active' && !renewsAt) {
-            // subscription-invoices payload omits renews_at; push safe floor forward until subscription_updated arrives
+            // Fallback floor only if Lemon Squeezy GET /subscriptions failed
             effectiveRenewsAt = new Date(Date.now() + 32 * 24 * 60 * 60 * 1000).toISOString();
         }
 
@@ -274,7 +382,7 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             meta_plan: targetPlan,
             meta_status: targetStatus,
             meta_customers_limit: targetLimit,
-            meta_subscription_id: subscriptionId || existingRecord?.meta_subscription_id || '',
+            meta_subscription_id: subscriptionId || currentSubId || '',
             meta_payment_id: orderId || existingRecord?.meta_payment_id || '',
             meta_renews_at: effectiveRenewsAt,
             updated_at: nowIso
@@ -291,7 +399,7 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             Boolean(existingRecord) &&
             targetLimit > (Number(existingRecord.meta_customers_limit) || 0);
 
-        if (isNewCycleEvent || isExpiredEvent) {
+        if (isNewCycleEvent) {
             updatePayload.meta_customers_used = 0;
             updatePayload.billing_cycle_start = nowIso;
             updatePayload.meta_alert_80_sent_at = null;
@@ -300,7 +408,6 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             updatePayload.meta_alert_80_sent_at = null;
             updatePayload.meta_alert_100_sent_at = null;
         }
-
 
         // 6. Database Upsert/Update
         let dbResult;
@@ -326,7 +433,23 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             return res.status(500).json({ success: false, error: 'Database update failed.' });
         }
 
-        // 7. Fire-and-forget Resend subscription lifecycle emails (deduped so initial signup sends 1 email)
+        // 7. Mid-Month Renew/Upgrade Double-Billing Protection:
+        // If a brand-new active subscription replaced an older active/past_due one, cancel the old sub immediately
+        const replacedOlderSubscription =
+            targetStatus === 'active' &&
+            (eventName === 'subscription_created' || eventName === 'subscription_payment_success') &&
+            Boolean(subscriptionId) &&
+            Boolean(currentSubId) &&
+            currentSubId !== subscriptionId &&
+            ['active', 'past_due'].includes(currentStatus);
+
+        if (replacedOlderSubscription) {
+            cancelLemonSqueezySubscription(currentSubId).catch((cancelErr) => {
+                console.warn(`[Lemon Squeezy Auto-Cancel Warn] Old sub ${currentSubId}:`, cancelErr.message);
+            });
+        }
+
+        // 8. Fire-and-forget Resend subscription lifecycle emails
         let emailEventType = null;
         if (eventName === 'subscription_created' && targetStatus === 'active') {
             emailEventType = 'activated';
@@ -337,7 +460,7 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             emailEventType = 'renewed';
         } else if (eventName === 'subscription_payment_failed') {
             emailEventType = 'payment_failed';
-        } else if (eventName === 'subscription_cancelled' || eventName === 'subscription_expired') {
+        } else if (isExpiredEvent) {
             emailEventType = 'canceled';
         }
 

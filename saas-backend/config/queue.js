@@ -115,6 +115,23 @@ export const abandonedCartQueue = new Queue('abandoned-cart-followups', {
 });
 
 /**
+ * Billing Sync Queue
+ * Shopify পেইড সাবস্ক্রিপশনের ৩০-দিনের মাসিক কোটা রিসেট ও স্ট্যাটাস সিঙ্ক করে
+ */
+export const billingSyncQueue = new Queue('billing-sync', {
+  connection: redisConnection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: {
+      type: 'exponential',
+      delay: 10000,
+    },
+    removeOnComplete: { count: 100 },
+    removeOnFail: { count: 200 },
+  },
+});
+
+/**
  * Graceful Shutdown Helper
  */
 export async function closeRedisConnections() {
@@ -126,6 +143,9 @@ export async function closeRedisConnections() {
   } catch (e) {}
   try {
     await abandonedCartQueue.close();
+  } catch (e) {}
+  try {
+    await billingSyncQueue.close();
   } catch (e) {}
   try {
     await redisConnection.quit();

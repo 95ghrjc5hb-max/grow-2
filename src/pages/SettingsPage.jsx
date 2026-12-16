@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import SettingsSidebar, { SETTINGS_TABS } from "../components/settings/SettingsSidebar.jsx";
 import GeneralProfileSection from "../components/settings/GeneralProfileSection.jsx";
@@ -10,10 +10,6 @@ import NotificationsSection from "../components/settings/NotificationsSection.js
 import ApiWebhooksSection from "../components/settings/ApiWebhooksSection.jsx";
 import BillingUsageSection from "../components/settings/BillingUsageSection.jsx";
 
-
-// Maps a tab id to the component that renders it. Using a lookup object
-// instead of a big switch/if-chain keeps this trivially extensible and
-// means each section only mounts (and only fires its fetch) when active.
 const SECTION_COMPONENTS = {
   profile: GeneralProfileSection,
   workspace: StoreWorkspacesSection,
@@ -25,9 +21,32 @@ const SECTION_COMPONENTS = {
   billing: BillingUsageSection,
 };
 
+function resolveInitialTab(location) {
+  const params = new URLSearchParams(location.search || "");
+  const queryTab = params.get("tab");
+  if (queryTab && SECTION_COMPONENTS[queryTab]) return queryTab;
+  if (params.has("billing")) return "billing";
+  if (location.state?.activeTab && SECTION_COMPONENTS[location.state.activeTab]) {
+    return location.state.activeTab;
+  }
+  return SETTINGS_TABS[0].id;
+}
+
 export default function SettingsPage() {
   const location = useLocation();
-  const [activeTab, setActiveTab] = useState(location.state?.activeTab || SETTINGS_TABS[0].id);
+  const [activeTab, setActiveTab] = useState(() => resolveInitialTab(location));
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search || "");
+    const queryTab = params.get("tab");
+    if (queryTab && SECTION_COMPONENTS[queryTab]) {
+      setActiveTab(queryTab);
+    } else if (params.has("billing")) {
+      setActiveTab("billing");
+    } else if (location.state?.activeTab && SECTION_COMPONENTS[location.state.activeTab]) {
+      setActiveTab(location.state.activeTab);
+    }
+  }, [location.search, location.state]);
 
   const ActiveSection = SECTION_COMPONENTS[activeTab] ?? GeneralProfileSection;
   const activeTabMeta = SETTINGS_TABS.find((t) => t.id === activeTab);
@@ -55,4 +74,3 @@ export default function SettingsPage() {
     </div>
   );
 }
-

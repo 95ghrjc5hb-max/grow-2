@@ -22,9 +22,10 @@ function getFromAddress() {
   return (
     process.env.RESEND_FROM_EMAIL ||
     process.env.EMAIL_FROM ||
-    'Grow <noreply@growcorebot.com>'
+    'GROW Core <hello@growcorebot.com>'
   ).trim();
 }
+
 
 function formatDateReadable(isoValue) {
   if (!isoValue) return null;
@@ -244,18 +245,24 @@ export const sendQuotaAlertEmail = async ({
       ? `Action required: ${channelLabel} quota reached (100%) — ${workspaceName}`
       : `Heads up: You have used 80% of your ${channelLabel} quota — ${workspaceName}`;
 
+          const isFreePlan = String(plan || '').toLowerCase().includes('free');
+    const pausedStatusLine = isFreePlan
+      ? 'Your one-time free trial is complete. Automated AI replies are paused until you choose a paid plan.'
+      : 'Automated AI replies are paused until you renew/upgrade a plan or your next billing cycle resets.';
+
     const bodyHtml = is100
       ? `<p style="margin:0 0 12px 0;">Your workspace <strong>${escapeHtml(workspaceName)}</strong> has reached <strong>100%</strong> of its current <strong>${escapeHtml(plan)}</strong> allocation for ${escapeHtml(channelLabel)}.</p>
          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:16px 0;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;">
            <tr>
              <td style="padding:14px 16px;font-size:13px;color:#991b1b;">
                <strong>Usage:</strong> ${escapeHtml(used)} / ${escapeHtml(limit)} ${escapeHtml(unitLabel)}<br/>
-               <strong>Status:</strong> Automated AI replies are paused until you upgrade or your next billing cycle resets.
+               <strong>Status:</strong> ${escapeHtml(pausedStatusLine)}
              </td>
            </tr>
          </table>
-         <p style="margin:0;">Upgrade your plan now from your Billing Settings to resume automated customer replies immediately.</p>`
-      : `<p style="margin:0 0 12px 0;">Your workspace <strong>${escapeHtml(workspaceName)}</strong> has used <strong>${escapeHtml(used)} of ${escapeHtml(limit)} ${escapeHtml(unitLabel)}</strong> (80%+) on your <strong>${escapeHtml(plan)}</strong> plan for ${escapeHtml(channelLabel)}.</p>
+         <p style="margin:0;">Renew or upgrade your plan anytime from your Billing Settings to resume automated customer replies immediately.</p>`
+
+     : `<p style="margin:0 0 12px 0;">Your workspace <strong>${escapeHtml(workspaceName)}</strong> has used <strong>${escapeHtml(used)} of ${escapeHtml(limit)} ${escapeHtml(unitLabel)}</strong> (80%+) on your <strong>${escapeHtml(plan)}</strong> plan for ${escapeHtml(channelLabel)}.</p>
          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:16px 0;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
            <tr>
              <td style="padding:14px 16px;font-size:13px;color:#92400e;">
@@ -338,16 +345,18 @@ export const sendSubscriptionEventEmail = async ({
       bodyHtml = `<p style="margin:0 0 12px 0;">We could not process the latest subscription payment for <strong>${escapeHtml(workspaceName)}</strong> (${escapeHtml(plan)} — ${escapeHtml(productLabel)}).</p>
         <p style="margin:0;">Please update your billing details to avoid any interruption to your automated customer support.</p>`;
       text = `Payment failed for ${workspaceName} (${plan}). Please update your payment method in Billing Settings: ${billingUrl}`;
-    } else if (eventType === 'canceled') {
+
+        } else if (eventType === 'canceled') {
       badge = 'CANCELED';
       badgeBg = '#f1f5f9';
       badgeColor = '#475569';
-      heading = 'Your subscription has been canceled';
-      subject = `Subscription canceled — ${workspaceName}`;
-      ctaLabel = 'View Plans & Reactivate';
-      bodyHtml = `<p style="margin:0 0 12px 0;">The ${escapeHtml(productLabel)} subscription for <strong>${escapeHtml(workspaceName)}</strong> has been canceled and your workspace has been moved to the Free tier.</p>
-        <p style="margin:0;">You can reactivate or switch plans anytime from your Billing Settings.</p>`;
-      text = `Your ${productLabel} subscription for ${workspaceName} has been canceled. You can reactivate anytime: ${billingUrl}`;
+      heading = 'Your subscription has ended';
+      subject = `Subscription ended — ${workspaceName}`;
+      ctaLabel = 'Renew Plan to Resume AI';
+      bodyHtml = `<p style="margin:0 0 12px 0;">The ${escapeHtml(productLabel)} subscription for <strong>${escapeHtml(workspaceName)}</strong> is no longer active, and automated AI replies are now paused.</p>
+        <p style="margin:0;">Renew or choose any plan from your Billing Settings anytime to resume automated customer support immediately.</p>`;
+      text = `Your ${productLabel} subscription for ${workspaceName} is no longer active and AI replies are paused. Renew anytime here: ${billingUrl}`;
+
     } else {
       badge = 'ACTIVE';
       bodyHtml = `<p style="margin:0 0 12px 0;">Thank you for upgrading <strong>${escapeHtml(workspaceName)}</strong> to <strong>${escapeHtml(plan)}</strong> for ${escapeHtml(productLabel)}.</p>

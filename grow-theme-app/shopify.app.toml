@@ -15,6 +15,10 @@ api_version = "2026-07"
 uri = "https://api.growcorebot.com/api/v1/shopify/webhook"
 compliance_topics = [ "customers/redact", "customers/data_request", "shop/redact" ]
 
+[[webhooks.subscriptions]]
+topics = [ "app_subscriptions/update", "app/uninstalled" ]
+uri = "https://api.growcorebot.com/api/v1/shopify/webhook"
+
 [access.admin]
 direct_api_mode = "offline"
 embedded_app_direct_api_access = false

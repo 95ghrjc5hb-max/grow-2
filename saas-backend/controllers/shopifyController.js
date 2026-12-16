@@ -520,8 +520,15 @@ export const handleShopifyCallback = async (req, res) => {
       );
     }
 
-    // Step F: Register Webhooks for Real-Time Sync
-    const webhookTopics = ['products/create', 'products/update', 'products/delete'];
+       // Step F: Register Webhooks for Real-Time Sync
+    const webhookTopics = [
+      'products/create',
+      'products/update',
+      'products/delete',
+      'app_subscriptions/update',
+      'app/uninstalled'
+    ];
+
     const backendUrl = (process.env.BACKEND_URL || 'https://api.growcorebot.com').replace(/\/+$/, '');
 
     for (const topic of webhookTopics) {
@@ -924,7 +931,7 @@ export const handleStorefrontChat = async (req, res) => {
 };
 
 // =========================================================================
-// 4. SHOPIFY WEBHOOK RECEIVER (Timing-Safe HMAC + Consistent Embedding Format)
+// 4. SHOPIFY WEBHOOK RECEIVER (Products + Billing Lifecycle + Uninstall)
 // =========================================================================
 export const handleShopifyWebhook = async (req, res) => {
   const hmacHeader = req.headers['x-shopify-hmac-sha256'];
@@ -951,39 +958,370 @@ export const handleShopifyWebhook = async (req, res) => {
   res.status(200).send('Webhook Verified & Received');
 
   try {
-    const topic = req.headers['x-shopify-topic'];
+    const topic = String(req.headers['x-shopify-topic'] || '').trim().toLowerCase();
     const cleanShop = shopifyService.normalizeShopifyDomain(req.headers['x-shopify-shop-domain']);
-    const product = req.body;
+    const payload = req.body;
 
-    if (!cleanShop || !topic || !product) return;
+    if (!cleanShop || !topic || !payload) return;
 
     const { data: integration } = await supabase
       .from('integrations')
-      .select('org_id, status, is_connected')
+      .select('id, org_id, status, is_connected, access_token, page_id, credentials')
       .eq('platform', 'shopify')
       .eq('page_id', cleanShop)
       .maybeSingle();
 
-    if (!integration?.org_id || integration.is_connected === false || integration.status === 'disconnected') {
+      const nowIso = new Date().toISOString();
+
+    // 0. SHOPIFY MANDATORY GDPR COMPLIANCE WEBHOOKS
+    if (topic === 'customers/data_request') {
+      console.log(
+        `[SHOPIFY GDPR] customers/data_request acknowledged for ${cleanShop} (org: ${integration?.org_id || 'none'})`
+      );
+      return;
+    }
+
+    if (topic === 'customers/redact') {
+      if (!integration?.org_id) {
+        console.log(`[SHOPIFY GDPR] customers/redact acknowledged for ${cleanShop} (no linked workspace)`);
+        return;
+      }
+
+      const orgId = integration.org_id;
+      const identifiers = [
+        payload?.customer?.id ? String(payload.customer.id).trim() : null,
+        payload?.customer?.email ? String(payload.customer.email).trim() : null,
+        payload?.customer?.phone ? String(payload.customer.phone).trim() : null
+      ].filter(Boolean);
+
+      if (identifiers.length > 0) {
+        const { data: matchedConvs } = await supabase
+          .from('conversations')
+          .select('id')
+          .eq('org_id', orgId)
+          .eq('channel', 'shopify')
+          .in('customer_identifier', identifiers);
+
+        if (matchedConvs && matchedConvs.length > 0) {
+          const convIds = matchedConvs.map((c) => c.id);
+          await supabase
+            .from('messages')
+            .delete()
+            .eq('org_id', orgId)
+            .in('conversation_id', convIds);
+
+          await supabase
+            .from('conversations')
+            .update({
+              customer_name: 'Redacted Customer',
+              customer_identifier: `redacted_${Date.now()}`,
+              draft_order: null,
+              last_message: '[Redacted]',
+              updated_at: nowIso
+            })
+            .eq('org_id', orgId)
+            .in('id', convIds);
+        }
+      }
+
+      console.log(`[SHOPIFY GDPR] customers/redact completed for ${cleanShop} (org: ${orgId})`);
+      return;
+    }
+
+    if (topic === 'shop/redact') {
+      if (!integration?.org_id) {
+        console.log(`[SHOPIFY GDPR] shop/redact acknowledged for ${cleanShop} (already purged)`);
+        return;
+      }
+
+      const orgId = integration.org_id;
+
+      // 1. Delete Shopify storefront messages & conversations only (preserves Meta channels)
+      const { data: shopifyConvs } = await supabase
+        .from('conversations')
+        .select('id')
+        .eq('org_id', orgId)
+        .eq('channel', 'shopify');
+
+      if (shopifyConvs && shopifyConvs.length > 0) {
+        const convIds = shopifyConvs.map((c) => c.id);
+        await supabase
+          .from('messages')
+          .delete()
+          .eq('org_id', orgId)
+          .in('conversation_id', convIds);
+
+        await supabase
+          .from('conversations')
+          .delete()
+          .eq('org_id', orgId)
+          .in('id', convIds);
+      }
+
+      // 2. Delete synced Shopify products only (preserves manually added Meta catalog products)
+      await supabase
+        .from('products')
+        .delete()
+        .eq('org_id', orgId)
+        .not('shopify_product_id', 'is', null);
+
+      // 3. Clear active paid Shopify billing state only (preserves Meta subscription)
+      const { data: billingRow } = await supabase
+        .from('billing_accounts')
+        .select('id, shopify_charge_id')
+        .or(`org_id.eq.${orgId},workspace_id.eq.${orgId}`)
+        .maybeSingle();
+
+      if (billingRow?.shopify_charge_id) {
+        await supabase
+          .from('billing_accounts')
+          .update({
+            shopify_status: 'canceled',
+            shopify_charge_id: null,
+            shopify_renews_at: null,
+            updated_at: nowIso
+          })
+          .eq('id', billingRow.id);
+      }
+
+      // 4. Purge Shopify integration record & credentials
+      await supabase
+        .from('integrations')
+        .delete()
+        .eq('id', integration.id);
+
+      console.log(`[SHOPIFY GDPR] shop/redact completed for ${cleanShop} (org: ${orgId}) — Meta data preserved`);
+      return;
+    }
+
+    if (!integration?.org_id) {
       return;
     }
     const orgId = integration.org_id;
 
+    // A. APP UNINSTALLED: Disconnect integration & cancel active paid Shopify subscription
+
+    if (topic === 'app/uninstalled') {
+      const cleanedCreds =
+        integration.credentials && typeof integration.credentials === 'object'
+          ? { ...integration.credentials }
+          : {};
+      delete cleanedCreds.access_token;
+      delete cleanedCreds.accessToken;
+      delete cleanedCreds.refresh_token;
+      delete cleanedCreds.token_expires_at;
+      delete cleanedCreds.refresh_token_expires_at;
+
+      await supabase
+        .from('integrations')
+        .update({
+          status: 'disconnected',
+          is_connected: false,
+          access_token: null,
+          credentials: cleanedCreds,
+          updated_at: nowIso
+        })
+        .eq('id', integration.id);
+
+      const { data: billingRow } = await supabase
+        .from('billing_accounts')
+        .select('id, shopify_plan, shopify_status, shopify_charge_id')
+        .or(`org_id.eq.${orgId},workspace_id.eq.${orgId}`)
+        .maybeSingle();
+
+      // Only pause paid Shopify subscriptions (never lock out an unused one-time free trial on reinstall)
+      if (
+        billingRow?.shopify_charge_id &&
+        ['active', 'past_due'].includes(String(billingRow.shopify_status || '').toLowerCase())
+      ) {
+        await supabase
+          .from('billing_accounts')
+          .update({
+            shopify_status: 'canceled',
+            shopify_renews_at: null,
+            updated_at: nowIso
+          })
+          .eq('id', billingRow.id);
+      }
+
+      console.log(`[SHOPIFY WEBHOOK] App uninstalled for ${cleanShop} (org ${orgId})`);
+      return;
+    }
+
+    // B. APP SUBSCRIPTION UPDATE: Sync CANCELLED / EXPIRED / FROZEN / ACTIVE status
+    if (topic === 'app_subscriptions/update') {
+      const subPayload = payload.app_subscription || payload;
+      const rawGid = String(subPayload?.admin_graphql_api_id || subPayload?.id || '').trim();
+      const extractedId = rawGid.includes('/') ? rawGid.split('/').pop() : rawGid;
+      const incomingChargeId = /^\d+$/.test(extractedId) ? extractedId : null;
+      const subStatus = String(subPayload?.status || '').trim().toUpperCase();
+
+      if (!subStatus) return;
+
+      const { data: existingBilling } = await supabase
+        .from('billing_accounts')
+        .select('id, shopify_plan, shopify_status, shopify_charge_id, shopify_messages_limit, shopify_renews_at')
+        .or(`org_id.eq.${orgId},workspace_id.eq.${orgId}`)
+        .maybeSingle();
+
+      if (!existingBilling) return;
+
+      const currentChargeId = existingBilling.shopify_charge_id
+        ? String(existingBilling.shopify_charge_id).trim()
+        : '';
+      const currentStatus = String(existingBilling.shopify_status || '').toLowerCase();
+
+      // STALE SUBSCRIPTION GUARD:
+      // Mid-month renew/upgrade with APPLY_IMMEDIATELY cancels the previous charge.
+      // Ignore delayed CANCELLED/EXPIRED/FROZEN/DECLINED events for that superseded charge ID.
+      if (
+        incomingChargeId &&
+        currentChargeId &&
+        currentChargeId !== incomingChargeId &&
+        ['CANCELLED', 'EXPIRED', 'DECLINED', 'FROZEN'].includes(subStatus)
+      ) {
+        console.log(
+          `[SHOPIFY WEBHOOK] Ignoring stale ${subStatus} for superseded charge ${incomingChargeId} (active is ${currentChargeId}).`
+        );
+        return;
+      }
+
+      if (subStatus === 'FROZEN') {
+        await supabase
+          .from('billing_accounts')
+          .update({
+            shopify_status: 'past_due',
+            updated_at: nowIso
+          })
+          .eq('id', existingBilling.id);
+
+        if (currentStatus !== 'past_due') {
+          sendSubscriptionEventEmail({
+            orgId,
+            eventType: 'payment_failed',
+            product: 'shopify',
+            plan: existingBilling.shopify_plan || 'Grow Pro',
+            limit: existingBilling.shopify_messages_limit || null
+          }).catch((err) => console.warn('[SHOPIFY WEBHOOK EMAIL WARN]:', err.message));
+        }
+        console.log(`[SHOPIFY WEBHOOK] Subscription FROZEN -> past_due for org ${orgId}`);
+        return;
+      }
+
+      if (subStatus === 'CANCELLED' || subStatus === 'EXPIRED') {
+        const nextStatus = subStatus === 'EXPIRED' ? 'expired' : 'canceled';
+        await supabase
+          .from('billing_accounts')
+          .update({
+            shopify_status: nextStatus,
+            shopify_renews_at: null,
+            updated_at: nowIso
+          })
+          .eq('id', existingBilling.id);
+
+        if (['active', 'past_due'].includes(currentStatus)) {
+          sendSubscriptionEventEmail({
+            orgId,
+            eventType: 'canceled',
+            product: 'shopify',
+            plan: existingBilling.shopify_plan || 'Grow Pro',
+            limit: existingBilling.shopify_messages_limit || null
+          }).catch((err) => console.warn('[SHOPIFY WEBHOOK EMAIL WARN]:', err.message));
+        }
+        console.log(`[SHOPIFY WEBHOOK] Subscription ${subStatus} -> ${nextStatus} for org ${orgId}`);
+        return;
+      }
+
+      if (subStatus === 'ACTIVE' && incomingChargeId) {
+        // Verify authoritative details from Shopify GraphQL (handles closed-tab approvals & unfreeze)
+        let verifiedSub = null;
+        if (integration.is_connected !== false && integration.status !== 'disconnected') {
+          try {
+            const validToken = await shopifyService.getValidShopifyAccessToken(integration);
+            verifiedSub = await shopifyService.verifyShopifySubscriptionCharge(
+              cleanShop,
+              validToken,
+              incomingChargeId
+            );
+          } catch (verifyErr) {
+            console.warn('[SHOPIFY WEBHOOK VERIFY WARN]:', verifyErr.message);
+          }
+        }
+
+        const allowTestCharges = process.env.SHOPIFY_BILLING_TEST_MODE === 'true';
+        if (verifiedSub && (verifiedSub.status !== 'ACTIVE' || (verifiedSub.test && !allowTestCharges))) {
+          return;
+        }
+
+        const matchedPlan = resolveShopifyPlan(verifiedSub?.name || subPayload?.name);
+        if (verifiedSub && matchedPlan && verifiedSub.amount < matchedPlan.price) {
+          return;
+        }
+
+        const isNewCharge = incomingChargeId !== currentChargeId;
+        const liveRenewsAt = verifiedSub?.currentPeriodEnd || existingBilling.shopify_renews_at || null;
+        const storedMs = existingBilling.shopify_renews_at ? Date.parse(existingBilling.shopify_renews_at) : NaN;
+        const liveMs = liveRenewsAt ? Date.parse(liveRenewsAt) : NaN;
+        const isAdvancedPeriod = Number.isFinite(storedMs) && Number.isFinite(liveMs) && liveMs > storedMs + 60_000;
+
+        const patch = {
+          shopify_status: 'active',
+          shopify_charge_id: incomingChargeId,
+          ...(matchedPlan ? { shopify_plan: matchedPlan.name, shopify_messages_limit: matchedPlan.limit } : {}),
+          ...(liveRenewsAt ? { shopify_renews_at: liveRenewsAt } : {}),
+          updated_at: nowIso
+        };
+
+        if (isNewCharge || isAdvancedPeriod) {
+          patch.shopify_messages_used = 0;
+          patch.shopify_cycle_start = nowIso;
+          patch.shopify_alert_80_sent_at = null;
+          patch.shopify_alert_100_sent_at = null;
+        }
+
+        await supabase
+          .from('billing_accounts')
+          .update(patch)
+          .eq('id', existingBilling.id);
+
+        if (isNewCharge || isAdvancedPeriod) {
+          sendSubscriptionEventEmail({
+            orgId,
+            eventType: isAdvancedPeriod && !isNewCharge ? 'renewed' : 'activated',
+            product: 'shopify',
+            plan: matchedPlan?.name || existingBilling.shopify_plan || 'Grow Pro',
+            limit: matchedPlan?.limit || existingBilling.shopify_messages_limit || null,
+            renewsAt: liveRenewsAt
+          }).catch((err) => console.warn('[SHOPIFY WEBHOOK EMAIL WARN]:', err.message));
+        }
+
+        console.log(`[SHOPIFY WEBHOOK] Subscription ACTIVE synced for org ${orgId} (charge ${incomingChargeId})`);
+        return;
+      }
+
+      return;
+    }
+
+    // C. PRODUCT SYNC WEBHOOKS (Only when store is connected)
+    if (integration.is_connected === false || integration.status === 'disconnected') {
+      return;
+    }
+
     if (topic === 'products/create' || topic === 'products/update') {
       const productData = {
         org_id: orgId,
-        name: product.title,
-        description: product.body_html ? product.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
-        price: Number(product.variants?.[0]?.price) || 0,
-        image_url: product.images?.[0]?.src || null,
-        stock_status: (product.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
-        shopify_product_id: String(product.id)
+        name: payload.title,
+        description: payload.body_html ? payload.body_html.replace(/<[^>]*>?/gm, '').trim() : '',
+        price: Number(payload.variants?.[0]?.price) || 0,
+        image_url: payload.images?.[0]?.src || null,
+        stock_status: (payload.variants?.[0]?.inventory_quantity ?? 1) > 0 ? 'in_stock' : 'out_of_stock',
+        shopify_product_id: String(payload.id)
       };
 
       const textToEmbed = buildProductEmbeddingText(productData);
       const embedding = await generateEmbedding(textToEmbed);
 
-     const { error: prodErr } = await supabase.from('products').upsert(
+      const { error: prodErr } = await supabase.from('products').upsert(
         {
           ...productData,
           embedding: normalizeEmbedding(embedding)
@@ -993,21 +1331,22 @@ export const handleShopifyWebhook = async (req, res) => {
       if (prodErr) {
         console.error('[SHOPIFY WEBHOOK] Product upsert error:', prodErr.message);
       } else {
-        console.log(`[SHOPIFY WEBHOOK] Product Auto-Synced: ${product.title}`);
+        console.log(`[SHOPIFY WEBHOOK] Product Auto-Synced: ${payload.title}`);
       }
     } else if (topic === 'products/delete') {
       await supabase
         .from('products')
         .delete()
         .eq('org_id', orgId)
-        .eq('shopify_product_id', String(product.id));
+        .eq('shopify_product_id', String(payload.id));
 
-      console.log(`[SHOPIFY WEBHOOK] Product Auto-Deleted: ${product.id}`);
+      console.log(`[SHOPIFY WEBHOOK] Product Auto-Deleted: ${payload.id}`);
     }
   } catch (err) {
     console.error('[SHOPIFY WEBHOOK ERROR]:', err.message);
   }
 };
+
 
 // =========================================================================
 // 5. SHOPIFY BILLING APPROVAL CALLBACK (Signed Redis State + Live Charge Verification)
@@ -1122,10 +1461,13 @@ export const handleShopifyBillingCallback = async (req, res) => {
       .eq('org_id', workspaceId)
       .maybeSingle();
 
-    const nowIso = new Date().toISOString();
+     const nowIso = new Date().toISOString();
+    const shopifyRenewsAt =
+      subscription.currentPeriodEnd ||
+      new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
     let dbError;
 
-      if (existingBilling) {
+    if (existingBilling) {
       const { error } = await supabase
         .from('billing_accounts')
         .update({
@@ -1134,6 +1476,8 @@ export const handleShopifyBillingCallback = async (req, res) => {
           shopify_charge_id: cleanChargeId,
           shopify_messages_limit: planConfig.limit,
           shopify_messages_used: 0,
+          shopify_renews_at: shopifyRenewsAt,
+          shopify_cycle_start: nowIso,
           shopify_alert_80_sent_at: null,
           shopify_alert_100_sent_at: null,
           updated_at: nowIso
@@ -1153,6 +1497,8 @@ export const handleShopifyBillingCallback = async (req, res) => {
         shopify_charge_id: cleanChargeId,
         shopify_messages_limit: planConfig.limit,
         shopify_messages_used: 0,
+        shopify_renews_at: shopifyRenewsAt,
+        shopify_cycle_start: nowIso,
         shopify_alert_80_sent_at: null,
         shopify_alert_100_sent_at: null,
         updated_at: nowIso
@@ -1171,10 +1517,12 @@ export const handleShopifyBillingCallback = async (req, res) => {
       eventType: 'activated',
       product: 'shopify',
       plan: planConfig.name,
-      limit: planConfig.limit
+      limit: planConfig.limit,
+      renewsAt: shopifyRenewsAt
     }).catch((err) => {
       console.warn('[Shopify Billing Email Warn]:', err.message);
     });
+
 
     console.log(`[Shopify Billing] Verified & upgraded org ${workspaceId} to ${planConfig.name}`);
     return res.redirect(`${frontendUrl}/settings?billing=success`);

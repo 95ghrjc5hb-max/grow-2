@@ -1141,20 +1141,31 @@ async function getBillingUsage(workspaceId) {
       .eq("org_id", safeOrgId)
   ]);
 
-  return {
+    return {
     meta_plan: billing?.meta_plan || "Grow Free",
     meta_status: billing?.meta_status || "active",
-    meta_customers_limit: billing?.meta_customers_limit || 10,
-    meta_customers_used: billing?.meta_customers_used || 0,
+    meta_customers_limit: billing?.meta_customers_limit ?? 10,
+    meta_customers_used: billing?.meta_customers_used ?? 0,
+    meta_renews_at: billing?.meta_renews_at || null,
+    has_meta_subscription: Boolean(
+      billing?.meta_subscription_id && String(billing.meta_subscription_id).trim()
+    ),
+    billing_cycle_start: billing?.billing_cycle_start || null,
 
     shopify_plan: billing?.shopify_plan || "Grow Free",
     shopify_status: billing?.shopify_status || "active",
-    shopify_messages_limit: billing?.shopify_messages_limit || 100,
-    shopify_messages_used: billing?.shopify_messages_used || 0,
+    shopify_messages_limit: billing?.shopify_messages_limit ?? 100,
+    shopify_messages_used: billing?.shopify_messages_used ?? 0,
+    shopify_renews_at: billing?.shopify_renews_at || null,
+    has_shopify_subscription: Boolean(
+      billing?.shopify_charge_id && String(billing.shopify_charge_id).trim()
+    ),
+    shopify_cycle_start: billing?.shopify_cycle_start || null,
 
     activeChats: activeChats || 0,
     chatsThisMonth: usedChats || 0
   };
+
 }
 
 async function getInvoices(workspaceId) {

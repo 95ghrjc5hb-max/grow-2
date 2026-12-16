@@ -65,11 +65,12 @@ process.on('unhandledRejection', (reason) => {
 
 async function bootstrap() {
   // 2. Dynamic imports ensure env checks pass before BullMQ/Supabase initialize
-  const [queueMod, outboundMod, inboundMod, abandonedMod] = await Promise.all([
+   const [queueMod, outboundMod, inboundMod, abandonedMod, billingSyncMod] = await Promise.all([
     import('./config/queue.js'),
     import('./workers/outboundWorker.js'),
     import('./workers/inboundWorker.js'),
     import('./workers/abandonedCartWorker.js'),
+    import('./workers/billingSyncWorker.js'),
   ]);
 
   closeRedisConnectionsFn = queueMod.closeRedisConnections || null;
@@ -78,7 +79,13 @@ async function bootstrap() {
     outboundMod.outboundWorker || outboundMod.default,
     inboundMod.inboundWorker || inboundMod.default,
     abandonedMod.abandonedCartWorker || abandonedMod.default,
+    billingSyncMod.billingSyncWorker || billingSyncMod.default,
   ].filter((w) => w && typeof w.close === 'function');
+
+  if (typeof billingSyncMod.scheduleBillingSyncJob === 'function') {
+    await billingSyncMod.scheduleBillingSyncJob();
+  }
+
 
   // Read exact queue names dynamically from BullMQ Worker instances (never hardcoded)
   const queueNames = activeWorkers.map((w) => w.name).filter(Boolean);

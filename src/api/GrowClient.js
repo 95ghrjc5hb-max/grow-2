@@ -103,13 +103,7 @@ getWorkspace: () => api.get("/settings/workspace"),
   updateNotificationSettings: (payload) => api.patch("/settings/notifications", payload),
   testWebhook: (channel) => api.post("/settings/notifications/test", { channel }),
 
-  // API keys & webhooks
-  getApiKeys: () => api.get("/settings/api-keys"),
-  createApiKey: (label) => api.post("/settings/api-keys", { label }),
-  revokeApiKey: (keyId) => api.delete(`/settings/api-keys/${keyId}`),
-  getWebhookLogs: (params) => api.get("/settings/api-keys/webhook-logs", { params }),
-
-  // API keys & webhooks
+   // API keys & webhooks
   getApiKeys: () => api.get("/settings/api-keys"),
   createApiKey: (label) => api.post("/settings/api-keys", { label }),
   revokeApiKey: (keyId) => api.delete(`/settings/api-keys/${keyId}`),
@@ -118,12 +112,14 @@ getWorkspace: () => api.get("/settings/workspace"),
   // Billing & usage
   getBillingUsage: () => api.get("/settings/billing"),
   getInvoices: () => api.get("/settings/billing/invoices"),
-  
+
   // Lemon Squeezy (Meta Suite) Billing
   updateMetaPlan: (payload) => api.post("/billing/lemon-squeezy/create-checkout", payload),
-  
+  openMetaCustomerPortal: (payload = {}) => api.post("/billing/lemon-squeezy/customer-portal", payload),
+
   // Shopify Billing
   updateShopifyPlan: (payload) => api.post("/shopify/billing/subscribe", payload)
+
 };
 
 
