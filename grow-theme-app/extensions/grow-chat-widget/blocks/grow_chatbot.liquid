@@ -1,14 +1,10 @@
-
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script>
-  // Global configuration for Grow AI
-  window.GROW_BACKEND_URL = "https://unloving-unnamed-flight.ngrok-free.dev";
-</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
 {% schema %}
 {
   "name": "GROW AI Chatbot",
   "target": "body",
+  "stylesheet": "bot.css",
   "javascript": "bot.js",
   "settings": []
 }

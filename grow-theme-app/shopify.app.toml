@@ -63,3 +63,11 @@ type = "metaobject_reference<$app:faq>"
 
 [sidekick]
 extensions_summary = "Read FAQ entries stored in the app"
+
+[network_access]
+allowed_sources = [
+  "https://api.growcorebot.com",
+  "https://cdn.jsdelivr.net",
+  "https://osauxwvzkinjaadpqgre.supabase.co"
+]
+
