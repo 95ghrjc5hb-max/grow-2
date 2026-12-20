@@ -1,6 +1,6 @@
+// saas-backend/worker.js
 import 'dotenv/config';
 
-// 1. Validate exact env vars used by config/supabase.js & config/queue.js BEFORE dynamic imports
 const isProduction = process.env.NODE_ENV === 'production';
 
 if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SECRET_KEY) {
@@ -17,7 +17,14 @@ if (isProduction) {
 
 let activeWorkers = [];
 let closeRedisConnectionsFn = null;
+let statusFlushTimer = null;
 let isShuttingDown = false;
+
+function extractWorkerInstances(mod, arrayKey, singleKey) {
+  if (Array.isArray(mod?.[arrayKey])) return mod[arrayKey];
+  const single = mod?.[singleKey] || mod?.default;
+  return single ? [single] : [];
+}
 
 async function shutdown(reason, exitCode = 0) {
   if (isShuttingDown) return;
@@ -25,7 +32,11 @@ async function shutdown(reason, exitCode = 0) {
 
   console.log(`🛑 [WORKER PROCESS] Shutting down (${reason}) — draining active jobs...`);
 
-  // Hard safety exit if a stuck job/socket hangs beyond 25s
+  if (statusFlushTimer) {
+    clearInterval(statusFlushTimer);
+    statusFlushTimer = null;
+  }
+
   const forceExitTimer = setTimeout(() => {
     console.error('⚠️  [WORKER PROCESS] Graceful shutdown timeout (25s) reached, forcing exit.');
     process.exit(exitCode || 1);
@@ -52,7 +63,6 @@ async function shutdown(reason, exitCode = 0) {
 process.on('SIGTERM', () => shutdown('SIGTERM', 0));
 process.on('SIGINT', () => shutdown('SIGINT', 0));
 
-// Exit with code 1 on fatal errors so Railway restarts a fresh, uncorrupted container
 process.on('uncaughtException', (err) => {
   console.error('🔴 [WORKER UNCAUGHT EXCEPTION]:', err);
   shutdown('uncaughtException', 1);
@@ -64,36 +74,51 @@ process.on('unhandledRejection', (reason) => {
 });
 
 async function bootstrap() {
-  // 2. Dynamic imports ensure env checks pass before BullMQ/Supabase initialize
-   const [queueMod, outboundMod, inboundMod, abandonedMod, billingSyncMod] = await Promise.all([
-    import('./config/queue.js'),
-    import('./workers/outboundWorker.js'),
-    import('./workers/inboundWorker.js'),
-    import('./workers/abandonedCartWorker.js'),
-    import('./workers/billingSyncWorker.js'),
-  ]);
+  const [queueMod, cacheMod, outboundMod, inboundMod, abandonedMod, billingSyncMod] =
+    await Promise.all([
+      import('./config/queue.js'),
+      import('./services/cacheService.js'),
+      import('./workers/outboundWorker.js'),
+      import('./workers/inboundWorker.js'),
+      import('./workers/abandonedCartWorker.js'),
+      import('./workers/billingSyncWorker.js'),
+    ]);
 
   closeRedisConnectionsFn = queueMod.closeRedisConnections || null;
 
   activeWorkers = [
-    outboundMod.outboundWorker || outboundMod.default,
-    inboundMod.inboundWorker || inboundMod.default,
-    abandonedMod.abandonedCartWorker || abandonedMod.default,
-    billingSyncMod.billingSyncWorker || billingSyncMod.default,
+    ...extractWorkerInstances(outboundMod, 'outboundWorkers', 'outboundWorker'),
+    ...extractWorkerInstances(inboundMod, 'inboundWorkers', 'inboundWorker'),
+    ...extractWorkerInstances(abandonedMod, 'abandonedCartWorkers', 'abandonedCartWorker'),
+    ...extractWorkerInstances(billingSyncMod, 'billingSyncWorkers', 'billingSyncWorker'),
   ].filter((w) => w && typeof w.close === 'function');
 
   if (typeof billingSyncMod.scheduleBillingSyncJob === 'function') {
     await billingSyncMod.scheduleBillingSyncJob();
   }
 
+  // Background WhatsApp delivery/read status batch flusher (keeps webhook HTTP 100% DB-free)
+  if (typeof cacheMod.flushWhatsAppStatusBatch === 'function') {
+    let flushing = false;
+    statusFlushTimer = setInterval(async () => {
+      if (flushing || isShuttingDown) return;
+      flushing = true;
+      try {
+        await cacheMod.flushWhatsAppStatusBatch(50);
+      } catch (err) {
+        console.warn('[WA STATUS FLUSHER WARN]:', err.message);
+      } finally {
+        flushing = false;
+      }
+    }, 2000);
+    statusFlushTimer.unref();
+  }
 
-  // Read exact queue names dynamically from BullMQ Worker instances (never hardcoded)
   const queueNames = activeWorkers.map((w) => w.name).filter(Boolean);
-
-  console.log('⚙️  [WORKER PROCESS] Dedicated BullMQ Worker service started');
   console.log(
-    `📡 [WORKER PROCESS] Active queues (${queueNames.length}): ${queueNames.join(', ') || 'none detected'}`
+    `⚙️  [WORKER PROCESS] Dedicated BullMQ Worker service started (shards=${queueMod.QUEUE_SHARD_COUNT})`
   );
+  console.log(`📡 [WORKER PROCESS] Active queues (${queueNames.length}): ${queueNames.join(', ')}`);
 }
 
 bootstrap().catch((err) => {

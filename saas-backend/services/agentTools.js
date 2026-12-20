@@ -1,6 +1,7 @@
 // saas-backend/services/agentTools.js
 import crypto from 'node:crypto';
 import { supabase } from '../config/supabase.js';
+import { redisConnection } from '../config/queue.js';
 import { searchStoreProducts } from './ragService.js';
 
 export const CORE_FIELD_IDS = new Set([
@@ -377,10 +378,12 @@ export function normalizeAgentState(rawDraft) {
     delivery_fee: Math.max(0, parseMoney(obj.delivery_fee, 0)),
    subtotal: Math.round(items.reduce((s, it) => s + it.line_total, 0) * 100) / 100,
     grand_total: 0,
-    custom_details: parseObjSafe(obj.custom_details),
+      custom_details: parseObjSafe(obj.custom_details),
     vip_profile_applied: Boolean(obj.vip_profile_applied),
+    checkout_idempotency_key: cleanString(obj.checkout_idempotency_key),
   };
 }
+
 
 function resolveCatalogProduct(storeProducts, suggestedProducts, productId, productName) {
   const list = Array.isArray(storeProducts) ? storeProducts : [];
@@ -1093,7 +1096,7 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
     const nextDetailsFp = `${state.customer_name || ''}|${state.phone_number || ''}|${state.delivery_address || ''}`;
     const totalChanged = Boolean(prevFingerprint) && prevGrandTotal > 0 && prevGrandTotal !== state.grand_total;
     const detailsChanged = Boolean(prevFingerprint) && prevDetailsFp !== nextDetailsFp;
-    if (
+     if (
       prevFingerprint !== nextFingerprint ||
       totalChanged ||
       detailsChanged ||
@@ -1101,8 +1104,16 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
     ) {
       // Lock commit_order for the remainder of this turn so customer MUST see and confirm the updated summary first
       turnTracker.cartMutatedThisTurn = true;
+      // Rotate checkout idempotency key whenever cart/details change
+      state.checkout_idempotency_key =
+        state.stage === 'AWAITING_CONFIRMATION' ? crypto.randomUUID() : null;
+    } else if (state.stage === 'AWAITING_CONFIRMATION' && !state.checkout_idempotency_key) {
+      state.checkout_idempotency_key = crypto.randomUUID();
+    } else if (state.stage !== 'AWAITING_CONFIRMATION') {
+      state.checkout_idempotency_key = null;
     }
     turnTracker.stateDirty = true;
+
 
     const customDetailsForDisplay = {};
     for (const f of fieldsConfig.customFields) {
@@ -1277,9 +1288,9 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       ...parseObjSafe(state.custom_details),
     };
 
-    if (isUpdatingPending && livePendingRow) {
+      if (isUpdatingPending && livePendingRow) {
       if (!sandboxMode) {
-        const { error: updateErr } = await supabase
+        const { data: updatedRow, error: updateErr } = await supabase
           .from('orders')
           .update({
             customer_name: finalCustomerName,
@@ -1295,13 +1306,26 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
             updated_at: new Date().toISOString(),
           })
           .eq('id', livePendingRow.id)
-          .eq('org_id', orgId);
+          .eq('org_id', orgId)
+          .eq('status', 'pending')
+          .select('id')
+          .maybeSingle();
 
         if (updateErr) {
           console.error('[agentTools] Pending order update error:', updateErr.message);
           return { ok: false, error: 'DB_UPDATE_FAILED', message: 'Temporary database error while updating order.' };
         }
+
+        if (!updatedRow) {
+          return {
+            ok: false,
+            error: 'ORDER_ALREADY_LOCKED',
+            order_id: livePendingRow.order_id,
+            message: `Order ${livePendingRow.order_id} was just confirmed or updated and can no longer be edited automatically. Offer human support instead.`,
+          };
+        }
       }
+
 
       const committedReceipt = {
         action: 'updated',
@@ -1365,7 +1389,62 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       };
     }
 
-    // Create brand-new order with atomic per-tenant sequential ID
+       // Create brand-new order with Redis + Postgres idempotency guard
+    const idempotencyKey =
+      state.checkout_idempotency_key ||
+      crypto
+        .createHash('sha256')
+        .update(
+          `${orgId}:${conversationId || senderId || ''}:${fingerprintCartItems(state.items)}:${state.grand_total}:${Math.floor(Date.now() / 300000)}`
+        )
+        .digest('hex')
+        .slice(0, 48);
+
+    const idemRedisKey = `order:idem:{${orgId}}:${idempotencyKey}`;
+    let acquiredIdemLock = true;
+    try {
+      const lockRes = await redisConnection.set(idemRedisKey, 'pending', 'EX', 600, 'NX');
+      if (lockRes !== 'OK') {
+        acquiredIdemLock = false;
+      }
+    } catch {}
+
+    if (!acquiredIdemLock) {
+      const { data: existingOrder } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('org_id', orgId)
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+
+      if (existingOrder) {
+        const existingReceipt = {
+          action: 'created',
+          deduplicated: true,
+          order_id: existingOrder.order_id,
+          customer_name: existingOrder.customer_name,
+          customer_phone: existingOrder.customer_phone,
+          address: existingOrder.address,
+          items: Array.isArray(existingOrder.items) ? existingOrder.items : normalizedItems,
+          products: existingOrder.products || finalProductsSummary,
+          quantity: existingOrder.quantity || totalQuantity,
+          subtotal: state.subtotal,
+          delivery_fee: existingOrder.delivery_charge ?? state.delivery_fee,
+          grand_total: existingOrder.total_amount ?? state.grand_total,
+          custom_details: parseObjSafe(existingOrder.custom_details),
+          currency,
+        };
+        resetStateAfterCommit(state, existingOrder.order_id);
+        turnTracker.stateDirty = true;
+        return {
+          ok: true,
+          ...existingReceipt,
+          instruction:
+            'This order was already recorded. Write a clear confirmation with the existing order_id, items, delivery fee, and grand total.',
+        };
+      }
+    }
+
     let generatedOrderId = null;
     try {
       const { data: seqOrderId, error: seqErr } = await supabase.rpc('next_org_order_id', {
@@ -1385,6 +1464,7 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       org_id: orgId,
       order_id: generatedOrderId,
       conversation_id: conversationId || null,
+      idempotency_key: idempotencyKey,
       customer_name: finalCustomerName,
       customer_phone: finalPhone,
       address: finalAddress,
@@ -1400,15 +1480,59 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
     };
 
     let { error: insertErr } = await supabase.from('orders').insert([insertRow]);
-    if (insertErr && insertErr.message?.includes('conversation_id')) {
-      const { conversation_id: _omit, ...fallbackRow } = insertRow;
+
+    // Safe fallback if optional columns haven't been migrated yet
+    if (insertErr && (insertErr.message?.includes('conversation_id') || insertErr.message?.includes('idempotency_key'))) {
+      const fallbackRow = { ...insertRow };
+      if (insertErr.message.includes('conversation_id')) delete fallbackRow.conversation_id;
+      if (insertErr.message.includes('idempotency_key')) delete fallbackRow.idempotency_key;
       ({ error: insertErr } = await supabase.from('orders').insert([fallbackRow]));
     }
 
+    // DB unique constraint caught a concurrent duplicate commit
+    if (insertErr && insertErr.code === '23505') {
+      const { data: existingOrder } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('org_id', orgId)
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+
+      if (existingOrder) {
+        const existingReceipt = {
+          action: 'created',
+          deduplicated: true,
+          order_id: existingOrder.order_id,
+          customer_name: existingOrder.customer_name,
+          customer_phone: existingOrder.customer_phone,
+          address: existingOrder.address,
+          items: Array.isArray(existingOrder.items) ? existingOrder.items : normalizedItems,
+          products: existingOrder.products || finalProductsSummary,
+          quantity: existingOrder.quantity || totalQuantity,
+          subtotal: state.subtotal,
+          delivery_fee: existingOrder.delivery_charge ?? state.delivery_fee,
+          grand_total: existingOrder.total_amount ?? state.grand_total,
+          custom_details: parseObjSafe(existingOrder.custom_details),
+          currency,
+        };
+        resetStateAfterCommit(state, existingOrder.order_id);
+        turnTracker.stateDirty = true;
+        return {
+          ok: true,
+          ...existingReceipt,
+          instruction:
+            'Write a self-contained confirmation message directly in your reply including the order_id, every item with quantity and price, delivery fee, and grand total.',
+        };
+      }
+    }
+
     if (insertErr) {
+      await redisConnection.del(idemRedisKey).catch(() => {});
       console.error('[agentTools] Order insert error:', insertErr.message);
       return { ok: false, error: 'DB_INSERT_FAILED', message: 'Temporary database error while saving order.' };
     }
+
+    await redisConnection.set(idemRedisKey, generatedOrderId, 'EX', 86400).catch(() => {});
 
     const committedReceipt = {
       action: 'created',
@@ -1436,6 +1560,7 @@ if (String(prod.stock_status || 'in_stock').trim().toLowerCase().replace(/\s+/g,
       instruction:
         'Write a self-contained confirmation message directly in your reply including the order_id, every item with quantity and price, delivery fee, and grand total. NEVER say "details below" without writing them.',
     };
+
   }
 
   // ── TOOL 4: get_order_status (Strictly Phone-Verified & Tenant-Isolated) ──
@@ -1630,4 +1755,5 @@ function resetStateAfterCommit(state, committedOrderId) {
   state.grand_total = 0;
   state.custom_details = {};
   state.vip_profile_applied = false;
+  state.checkout_idempotency_key = null;
 }

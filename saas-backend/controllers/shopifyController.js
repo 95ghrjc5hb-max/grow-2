@@ -8,6 +8,15 @@ import { checkAndIncrementShopifyUsage, refundShopifyUsage } from '../services/u
 import { sendSubscriptionEventEmail } from '../services/emailService.js';
 import * as shopifyService from '../services/shopifyService.js';
 import { encryptToken } from '../utils/tokenCrypto.js';
+import {
+  getIntegrationByChannel,
+  getIntegrationByIdCached,
+  getBotConfigCached,
+  getStoreProductsCached,
+  invalidateIntegrationCache,
+  invalidateProductsCache,
+} from '../services/cacheService.js';
+
 
 const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-07';
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -460,9 +469,13 @@ export const handleShopifyCallback = async (req, res) => {
 
       if (integError) {
         console.error('[shopifyController] Supabase Integration Save Error:', integError.message);
-      } else {
+           } else {
+        await invalidateIntegrationCache(targetOrgId, existingInteg?.id || null, 'shopify', [
+          cleanShopDomain,
+        ]);
         console.log(`[shopifyController] Store connected: ${cleanShopDomain} -> Org: ${targetOrgId}`);
       }
+
 
       // Background product sync & embeddings
       (async () => {
@@ -505,7 +518,9 @@ export const handleShopifyCallback = async (req, res) => {
             }
           }
 
+          await invalidateProductsCache(targetOrgId);
           console.log(`[shopifyController] Auto-sync completed for ${shopifyProducts.length} items`);
+
         } catch (syncErr) {
           console.error(
             '[shopifyController] Background product sync error:',
@@ -603,12 +618,7 @@ export const handleStorefrontChat = async (req, res) => {
       });
     }
 
-    const { data: integ } = await supabase
-      .from('integrations')
-      .select('id, org_id, status, is_connected, access_token, page_id, credentials')
-      .eq('platform', 'shopify')
-      .eq('page_id', cleanShop)
-      .maybeSingle();
+       const integ = await getIntegrationByChannel('shopify', [cleanShop]);
 
     if (!integ?.org_id || integ.is_connected === false || integ.status === 'disconnected') {
       console.warn(`[shopifyController] Unregistered or disconnected storefront shop: ${cleanShop}`);
@@ -619,14 +629,13 @@ export const handleStorefrontChat = async (req, res) => {
     }
     const targetOrgId = integ.org_id;
 
-    // Unified Inbox Integration (Sync Visitor & Conversation with draft_order state)
-
+    // Unified Inbox Integration (Sync Visitor & Conversation with draft_order + draft_version state)
     const visitorId = String(session_id || req.ip || `shopify_guest_${Date.now()}`).slice(0, 128);
     const displayName = String(customer_name || `Shopify Visitor (${visitorId.slice(-4)})`).slice(0, 100);
 
     const { data: existingConv } = await supabase
       .from('conversations')
-      .select('id, ai_active, draft_order, customer_name')
+      .select('id, ai_active, draft_order, draft_version, customer_name')
       .eq('org_id', targetOrgId)
       .eq('customer_identifier', visitorId)
       .eq('channel', 'shopify')
@@ -648,8 +657,9 @@ export const handleStorefrontChat = async (req, res) => {
           message_count: 0,
           updated_at: new Date().toISOString()
         })
-        .select('id, ai_active, draft_order, customer_name')
+        .select('id, ai_active, draft_order, draft_version, customer_name')
         .single();
+
 
       if (convErr) {
         console.error('[shopifyController] Failed to create conversation:', convErr.message);
@@ -676,13 +686,7 @@ export const handleStorefrontChat = async (req, res) => {
       savedCustomerMsg = insertedMsg || null;
     }
 
-    const { data: botConfig } = await supabase
-      .from('bot_configs')
-      .select('*')
-      .eq('org_id', targetOrgId)
-      .limit(1)
-      .maybeSingle();
-
+       const botConfig = await getBotConfigCached(targetOrgId);
     const botLanguage = botConfig?.bot_language || 'auto';
 
     if (audio && !effectiveMessage) {
@@ -705,37 +709,32 @@ export const handleStorefrontChat = async (req, res) => {
       }
     }
 
-        if ((botConfig && botConfig.is_active === false) || (conv && conv.ai_active === false)) {
+    if ((botConfig && botConfig.is_active === false) || (conv && conv.ai_active === false)) {
       return res.status(200).json({
         conversation_id: conv?.id || null,
         success: true,
         reply: null,
-        handover: true
+        handover: true,
+        realtime_enabled: true
       });
     }
 
-    // Check & Increment Shopify Message Usage Limit (after pause guard so paused chats never burn credits)
     const usage = await checkAndIncrementShopifyUsage(targetOrgId, {
       conversationId: conv?.id || null
     });
     if (!usage.allowed) {
-      // Customer message is already saved in Unified Inbox; merchant is notified via email (once per cycle).
-      // Never leak internal SaaS billing/upgrade messages to storefront shoppers.
       console.log(`[SHOPIFY AI BLOCKED] Org ${targetOrgId} skipped AI reply (${usage.reason})`);
       return res.status(200).json({
         conversation_id: conv?.id || null,
         success: true,
         reply: null,
-        handover: true
+        handover: true,
+        realtime_enabled: true
       });
     }
 
-    // Load lightweight store catalog (excludes heavy pgvector embedding column)
+    const products = await getStoreProductsCached(targetOrgId);
 
-    const { data: products } = await supabase
-      .from('products')
-      .select('id, org_id, name, price, description, stock_status, image_url, shopify_product_id')
-      .eq('org_id', targetOrgId);
 
     let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-8) : [];
     if (finalHistory.length === 0 && conv?.id) {
@@ -841,24 +840,45 @@ export const handleStorefrontChat = async (req, res) => {
     }
 
 
-    // Persist updated Stateful Hybrid Agent state
+       // Persist updated Stateful Hybrid Agent state with optimistic draft_version check
     if (conv?.id && aiResponse?.stateDirty && aiResponse.updatedState && typeof aiResponse.updatedState === 'object') {
-      await supabase
+      const expectedVersion = Number.isInteger(conv.draft_version)
+        ? conv.draft_version
+        : Number(rawConvDraft?._version) || 0;
+      const nextVersion = expectedVersion + 1;
+      const versionedState = { ...aiResponse.updatedState, _version: nextVersion };
+
+      const { error: verErr } = await supabase
         .from('conversations')
         .update({
-          draft_order: aiResponse.updatedState,
+          draft_order: versionedState,
+          draft_version: nextVersion,
           draft_updated_at: aiResponse.committedOrder ? null : new Date().toISOString()
         })
         .eq('id', conv.id)
-        .eq('org_id', targetOrgId);
+        .eq('org_id', targetOrgId)
+        .eq('draft_version', expectedVersion);
+
+      if (verErr && verErr.message?.includes('draft_version')) {
+        await supabase
+          .from('conversations')
+          .update({
+            draft_order: versionedState,
+            draft_updated_at: aiResponse.committedOrder ? null : new Date().toISOString()
+          })
+          .eq('id', conv.id)
+          .eq('org_id', targetOrgId);
+      }
     }
 
-    // Sync newly committed storefront order to Shopify Admin
+    // Sync newly committed storefront order to Shopify Admin (load full integration credentials from cache)
     if (aiResponse?.committedOrder?.action === 'created') {
       try {
         const committed = aiResponse.committedOrder;
-        const validToken = await shopifyService.getValidShopifyAccessToken(integ);
+        const fullInteg = await getIntegrationByIdCached(targetOrgId, integ.id);
+        const validToken = fullInteg ? await shopifyService.getValidShopifyAccessToken(fullInteg) : null;
         if (validToken) {
+
           await shopifyService.createShopifyOrder(cleanShop, validToken, {
             customer_name: committed.customer_name,
             phone_number: committed.customer_phone,
@@ -917,9 +937,11 @@ export const handleStorefrontChat = async (req, res) => {
       committedOrder: aiResponse?.committedOrder || null,
       imageUrl: primaryImage,
       image_url: primaryImage,
-      imageUrls: imagesToSend,
-      handover: Boolean(aiResponse?.handover)
+        imageUrls: imagesToSend,
+      handover: Boolean(aiResponse?.handover),
+      realtime_enabled: Boolean(aiResponse?.handover)
     });
+
   } catch (error) {
     console.error('[shopifyController] handleStorefrontChat Fatal Error:', error.message);
     return res.status(200).json({
@@ -1035,6 +1057,8 @@ export const handleShopifyWebhook = async (req, res) => {
       }
 
       const orgId = integration.org_id;
+await invalidateIntegrationCache(orgId, integration.id, 'shopify', [cleanShop]);
+await invalidateProductsCache(orgId);
 
       // 1. Delete Shopify storefront messages & conversations only (preserves Meta channels)
       const { data: shopifyConvs } = await supabase
@@ -1102,6 +1126,7 @@ export const handleShopifyWebhook = async (req, res) => {
     // A. APP UNINSTALLED: Disconnect integration & cancel active paid Shopify subscription
 
     if (topic === 'app/uninstalled') {
+      await invalidateIntegrationCache(orgId, integration.id, 'shopify', [cleanShop]);
       const cleanedCreds =
         integration.credentials && typeof integration.credentials === 'object'
           ? { ...integration.credentials }
@@ -1334,6 +1359,7 @@ export const handleShopifyWebhook = async (req, res) => {
         console.log(`[SHOPIFY WEBHOOK] Product Auto-Synced: ${payload.title}`);
       }
     } else if (topic === 'products/delete') {
+      await invalidateProductsCache(orgId);
       await supabase
         .from('products')
         .delete()

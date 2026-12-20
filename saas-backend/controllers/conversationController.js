@@ -8,6 +8,11 @@ import ffmpegPath from 'ffmpeg-static';
 import { supabase } from '../config/supabase.js';
 import { enqueueOutboundMessage } from '../services/queueService.js';
 import { checkAndIncrementMetaUsage } from '../services/usageService.js';
+import {
+  setConversationAiActiveCache,
+  invalidateBotConfigCache,
+} from '../services/cacheService.js';
+
 
 const execFileAsync = promisify(execFile);
 
@@ -56,7 +61,7 @@ export const getConversations = async (req, res) => {
       });
     }
 
-   // Fetch conversations and messages strictly by organization (messages sorted chronologically)
+     // Fetch latest 50 conversations strictly by organization (prevents unbounded payload at scale)
     const { data: conversations, error } = await supabase
       .from('conversations')
       .select(`
@@ -65,7 +70,9 @@ export const getConversations = async (req, res) => {
       `)
       .eq('org_id', orgId)
       .order('updated_at', { ascending: false })
+      .limit(50)
       .order('created_at', { ascending: true, referencedTable: 'messages' });
+
 
     if (error) throw error;
 
@@ -90,12 +97,14 @@ export const getConversations = async (req, res) => {
 
     const storeAiActive = !(botConfig && botConfig.is_active === false);
 
-    return res.status(200).json({
+     return res.status(200).json({
       success: true,
+      org_id: orgId,
       data: sortedConversations,
       conversations: sortedConversations,
       store_ai_active: storeAiActive
     });
+
   } catch (error) {
     console.error('[UNIFIED INBOX FETCH ERROR]:', error.message);
     return res.status(500).json({
@@ -555,11 +564,14 @@ export const toggleAiState = async (req, res) => {
 
     if (error) throw error;
 
-    if (!data || data.length === 0) {
+     if (!data || data.length === 0) {
       return res.status(404).json({ success: false, error: 'Conversation not found.' });
     }
 
+    await setConversationAiActiveCache(orgId, id, ai_active);
+
     return res.status(200).json({ success: true, data });
+
   } catch (error) {
     console.error('[TOGGLE AI ERROR]:', error.message);
     return res.status(500).json({ success: false, error: 'Failed to update AI state.' });
@@ -644,14 +656,17 @@ if (existing?.id) {
           .insert({ org_id: orgId, is_active }));
       }
 
-      if (insertErr) throw insertErr;
+        if (insertErr) throw insertErr;
     }
+
+    await invalidateBotConfigCache(orgId);
 
     return res.status(200).json({
       success: true,
       is_active,
       store_ai_active: is_active
     });
+
   } catch (error) {
     console.error('[TOGGLE STORE PAUSE ERROR]:', error.message);
     return res.status(500).json({ success: false, error: 'Failed to update store AI state.' });

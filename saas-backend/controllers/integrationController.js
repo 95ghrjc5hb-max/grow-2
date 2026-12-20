@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { supabase } from '../config/supabase.js';
 import { encryptToken } from '../utils/tokenCrypto.js';
+import { invalidateIntegrationCache } from '../services/cacheService.js';
 
 const GRAPH_API_URL = 'https://graph.facebook.com/v20.0';
 const ALLOWED_PLATFORMS = new Set(['messenger', 'facebook', 'instagram', 'whatsapp', 'shopify']);
@@ -205,11 +206,13 @@ export const connectWhatsAppOAuth = async (req, res) => {
         { onConflict: 'org_id, platform' }
       );
 
-    if (error) throw error;
+     if (error) throw error;
+    await invalidateIntegrationCache(orgId, null, 'whatsapp', [phoneNumberId, phoneData?.id, wabaId]);
 
     return res.status(200).json({
       success: true,
       message: 'WhatsApp Business connected and activated successfully!',
+
       data: {
         platform: 'whatsapp',
         page_id: phoneNumberId,
@@ -268,11 +271,17 @@ export const connectWhatsApp = async (req, res) => {
         { onConflict: 'org_id, platform' }
       );
 
-    if (error) throw error;
+      if (error) throw error;
+    await invalidateIntegrationCache(orgId, null, 'whatsapp', [
+      phoneNumberId,
+      phoneNumber,
+      businessAccountId,
+    ]);
 
     return res.status(200).json({
       success: true,
       message: 'WhatsApp connected successfully!',
+
       data: {
         platform: 'whatsapp',
         page_id: phoneNumberId || phoneNumber,
@@ -307,6 +316,13 @@ export const disconnectIntegration = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid platform specified.' });
     }
 
+      const { data: existingInteg } = await supabase
+      .from('integrations')
+      .select('id, page_id, credentials')
+      .eq('org_id', orgId)
+      .eq('platform', platform)
+      .maybeSingle();
+
     const { error } = await supabase
       .from('integrations')
       .delete()
@@ -314,6 +330,18 @@ export const disconnectIntegration = async (req, res) => {
       .eq('platform', platform);
 
     if (error) throw error;
+
+    if (existingInteg) {
+      await invalidateIntegrationCache(orgId, existingInteg.id, platform, [
+        existingInteg.page_id,
+        existingInteg.credentials?.phoneNumberId,
+        existingInteg.credentials?.phone_number_id,
+        existingInteg.credentials?.wabaId,
+        existingInteg.credentials?.ig_user_id,
+        existingInteg.credentials?.shop_domain,
+      ]);
+    }
+
 
     return res.status(200).json({
       success: true,

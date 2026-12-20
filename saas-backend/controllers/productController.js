@@ -1,6 +1,7 @@
 // saas-backend/controllers/productController.js
 import { supabase } from '../config/supabase.js';
 import { embedAndSaveProduct } from '../services/ragService.js';
+import { invalidateProductsCache } from '../services/cacheService.js';
 
 // 1. CREATE PRODUCT WITH IMAGE URL
 
@@ -35,12 +36,15 @@ import { embedAndSaveProduct } from '../services/ragService.js';
       .select()
       .single();
 
-    if (insertError) {
+     if (insertError) {
       console.error('[ProductController] Insert error:', insertError.message);
       return res.status(500).json({ error: insertError.message });
     }
 
+    await invalidateProductsCache(org_id);
+
     // Background auto-embedding + Auto-Vision indexing trigger
+
     setImmediate(async () => {
       console.log(`[Auto-Embedding] Generating vector + vision tags for: ${product.id}`);
       await embedAndSaveProduct(product.id, {
@@ -88,11 +92,14 @@ export async function updateProduct(req, res) {
       .select()
       .single();
 
-    if (updateError) {
+       if (updateError) {
       return res.status(500).json({ error: updateError.message });
     }
 
+    await invalidateProductsCache(updatedProduct?.org_id || org_id);
+
     // Re-generate embedding + visual tags on update
+
     setImmediate(async () => {
       await embedAndSaveProduct(id, {
         name: updatedProduct.name,

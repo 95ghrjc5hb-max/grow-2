@@ -1,7 +1,17 @@
 const SB_URL="https://osauxwvzkinjaadpqgre.supabase.co";
 const SB_KEY="sb_publishable_KEKFu0ltlIGA9s-d7lMczQ_t4_HB_im";
 const API_URL="https://api.growcorebot.com";
-let rtChan=null;
+let rtChan=null,rtClient=null,rtTimer=null;
+function closeRt(){
+  if(rtTimer){clearTimeout(rtTimer);rtTimer=null;}
+  if(rtClient&&rtChan){rtClient.removeChannel(rtChan);}
+  rtChan=null;rtClient=null;
+}
+function touchRt(){
+  if(rtTimer)clearTimeout(rtTimer);
+  rtTimer=setTimeout(closeRt,600000);
+}
+
 
 function getSid(){
   try{
@@ -13,11 +23,13 @@ function getSid(){
 
 function subAgent(id){
   const sb=window.supabase;
-  if(!sb||rtChan||!id)return;
-  const c=sb.createClient(SB_URL,SB_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
-  rtChan=c.channel("storefront_"+id).on("postgres_changes",{event:"INSERT",schema:"public",table:"messages",filter:"conversation_id=eq."+id},(p)=>{
+  if(!sb||!id)return;
+  if(rtChan){touchRt();return;}
+  rtClient=sb.createClient(SB_URL,SB_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
+  rtChan=rtClient.channel("storefront_"+id).on("postgres_changes",{event:"INSERT",schema:"public",table:"messages",filter:"conversation_id=eq."+id},(p)=>{
     const m=p.new;
     if(!m||m.sender!=="agent")return;
+    touchRt();
     const b=document.getElementById("grow-ai-body");
     if(!b)return;
     const d=document.createElement("div");
@@ -26,7 +38,9 @@ function subAgent(id){
     b.appendChild(d);
     b.scrollTop=b.scrollHeight;
   }).subscribe();
+  touchRt();
 }
+
 
 function initGrowWidget(){
   if(document.getElementById("grow-ai-bubble"))return;
@@ -122,8 +136,8 @@ function initGrowWidget(){
         body:JSON.stringify({message:txt,shop,session_id:sid,image:im,audio:au})
       });
       if(!res.ok)throw new Error(res.status);
-      const d=await res.json();
-      if(d.conversation_id)subAgent(d.conversation_id);
+           const d=await res.json();
+      if(d.conversation_id&&(d.realtime_enabled||d.handover))subAgent(d.conversation_id);
       if(body.contains(ld))body.removeChild(ld);
       if(d.reply){
         const bDiv=document.createElement("div");

@@ -1,7 +1,9 @@
+// saas-backend/services/queueService.js
 import crypto from 'node:crypto';
 import {
-  inboundQueue,
-  outboundQueue,
+  getInboundQueueForOrg,
+  getOutboundQueueForOrg,
+  getOrgShardIndex,
   abandonedCartQueue,
   redisConnection,
 } from '../config/queue.js';
@@ -21,6 +23,7 @@ const INBOUND_MEDIA_BURST_WINDOW_MS = Math.min(
   12000
 );
 
+// Both KEYS share the same {convHash} slot -> 100% Redis Cluster safe
 const PUSH_BURST_EVENT_LUA = `
   redis.call("RPUSH", KEYS[1], ARGV[1])
   redis.call("EXPIRE", KEYS[1], tonumber(ARGV[3]))
@@ -41,11 +44,6 @@ function hashJobIdPart(value) {
     .slice(0, 32);
 }
 
-/**
- * 10-second window hash for jobs without a database ID.
- * Prevents instant duplicate enqueues while allowing the same message/image
- * to be sent to the same user again later.
- */
 function hashPayloadWithWindow(payload) {
   try {
     const timeBucket = Math.floor(Date.now() / 10000); // 10s deduplication window
@@ -54,7 +52,7 @@ function hashPayloadWithWindow(payload) {
       .update(JSON.stringify({ ...payload, timeBucket }))
       .digest('hex')
       .slice(0, 16);
-  } catch (e) {
+  } catch {
     return `${Date.now()}`;
   }
 }
@@ -78,8 +76,16 @@ function sanitizeRawEvent(rawEvent) {
   return copy;
 }
 
+function detectOutboundMediaType(messagePayload) {
+  if (!messagePayload || typeof messagePayload !== 'object') return 'text';
+  if (messagePayload.type === 'image' || messagePayload.attachment?.type === 'image') return 'image';
+  if (messagePayload.type === 'audio' || messagePayload.attachment?.type === 'audio') return 'audio';
+  if (messagePayload.type === 'video' || messagePayload.attachment?.type === 'video') return 'video';
+  return 'text';
+}
+
 /**
- * Enqueue an inbound webhook event
+ * Enqueue an inbound webhook event onto the org's deterministic shard queue
  */
 export const enqueueInboundEvent = async ({
   platform,
@@ -102,26 +108,37 @@ export const enqueueInboundEvent = async ({
     throw new Error(`[INBOUND ENQUEUE ERROR] Invalid platform: ${platform}`);
   }
 
- // 1. Fast Redis deduplication for Meta webhook retries (and 10s fallback if platformMessageId is absent)
+  // 1. Atomic Redis deduplication (24h for platformMessageId, 10s window fallback without mid)
   const dedupKey = platformMessageId
     ? `inbound:dedup:${sanitizeJobIdPart(orgId)}:${platform}:${hashJobIdPart(platformMessageId)}`
-    : `inbound:dedup:${sanitizeJobIdPart(orgId)}:${platform}:noid:${hashPayloadWithWindow({ senderId, messageText, imageUrl, audioUrl, audioMediaId })}`;
-  const dedupTtl = platformMessageId ? 3600 : 10;
+    : `inbound:dedup:${sanitizeJobIdPart(orgId)}:${platform}:noid:${hashPayloadWithWindow({
+        senderId,
+        messageText,
+        imageUrl,
+        audioUrl,
+        audioMediaId,
+      })}`;
+  const dedupTtl = platformMessageId ? 86400 : 10;
   const isFirst = await redisConnection.set(dedupKey, '1', 'EX', dedupTtl, 'NX');
   if (isFirst !== 'OK') {
     console.log(`[INBOUND DEDUP] Skipping duplicate inbound event (${platformMessageId || 'noid'})`);
     return { id: dedupKey, skipped: true };
   }
 
+  const targetInboundQueue = getInboundQueueForOrg(orgId);
+  const shardIndex = getOrgShardIndex(orgId);
+
   try {
     const receivedAt = new Date().toISOString();
 
-    // 2. If burst merge is enabled (>0ms), buffer into Redis and schedule a single debounced job
+    // 2. Burst coalescing path (Redis Cluster hash-tagged keys)
     if (INBOUND_BURST_WINDOW_MS > 0) {
       const convHash = hashJobIdPart(`${orgId}:${platform}:${senderId}`);
-      const burstBufferKey = `inbound:burst:${convHash}`;
-      const burstLatestKey = `inbound:burst-latest:${convHash}`;
-      const jobId = `inb-${sanitizeJobIdPart(orgId)}-${platform}-${convHash.slice(0, 12)}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const burstBufferKey = `inbound:burst:{${convHash}}`;
+      const burstLatestKey = `inbound:burst-latest:{${convHash}}`;
+      const jobId = platformMessageId
+        ? `inb-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`
+        : `inb-${sanitizeJobIdPart(orgId)}-${platform}-${convHash.slice(0, 12)}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
       const eventItem = {
         customerName,
@@ -144,7 +161,7 @@ export const enqueueInboundEvent = async ({
         '300'
       );
 
-   const trimmedTxt = String(messageText || '').trim();
+      const trimmedTxt = String(messageText || '').trim();
       const isUncaptionedMedia =
         Boolean(imageUrl || audioUrl || audioMediaId) &&
         (!trimmedTxt ||
@@ -153,11 +170,12 @@ export const enqueueInboundEvent = async ({
           trimmedTxt === '[Voice message]');
       const burstDelayMs = isUncaptionedMedia ? INBOUND_MEDIA_BURST_WINDOW_MS : INBOUND_BURST_WINDOW_MS;
 
-      const job = await inboundQueue.add(
+      const job = await targetInboundQueue.add(
         `process-${platform}`,
         {
           platform,
           orgId,
+          shardIndex,
           integrationId,
           senderId,
           customerName,
@@ -175,34 +193,35 @@ export const enqueueInboundEvent = async ({
         { jobId, delay: burstDelayMs }
       );
 
-      // Best-effort cancel superseded delayed job (safe even if already active/gone)
+      // Cancel superseded delayed job on the SAME shard queue
       if (prevJobId && prevJobId !== jobId) {
         try {
-          const prevJob = await inboundQueue.getJob(prevJobId);
+          const prevJob = await targetInboundQueue.getJob(prevJobId);
           if (prevJob) await prevJob.remove();
-        } catch (_) {}
+        } catch {}
       }
 
       console.log(
-        `[INBOUND BURST QUEUED] Job ID: ${job.id} | Delay: ${burstDelayMs}ms | Platform: ${platform} | Sender: ${senderId}`
+        `[INBOUND BURST QUEUED] Shard:${shardIndex} | Job:${job.id} | Delay:${burstDelayMs}ms | Platform:${platform}`
       );
       return job;
     }
 
-    // Fallback direct enqueue when INBOUND_BURST_MS=0
-    let jobId;
-    if (platformMessageId) {
-      jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`;
-    } else {
-      const fallback = hashPayloadWithWindow({ senderId, messageText, imageUrl });
-      jobId = `in-${sanitizeJobIdPart(orgId)}-${platform}-noid-${fallback}`;
-    }
+    // 3. Direct enqueue fallback when INBOUND_BURST_MS=0 (jobId = platform_message_id hash)
+    const jobId = platformMessageId
+      ? `in-${sanitizeJobIdPart(orgId)}-${platform}-${hashJobIdPart(platformMessageId)}`
+      : `in-${sanitizeJobIdPart(orgId)}-${platform}-noid-${hashPayloadWithWindow({
+          senderId,
+          messageText,
+          imageUrl,
+        })}`;
 
-    const job = await inboundQueue.add(
+    const job = await targetInboundQueue.add(
       `process-${platform}`,
       {
         platform,
         orgId,
+        shardIndex,
         integrationId,
         senderId,
         customerName,
@@ -218,10 +237,9 @@ export const enqueueInboundEvent = async ({
       { jobId }
     );
 
-    console.log(`[INBOUND ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Sender: ${senderId}`);
+    console.log(`[INBOUND ENQUEUED] Shard:${shardIndex} | Job:${job.id} | Platform:${platform}`);
     return job;
   } catch (err) {
-    // Roll back dedup key on enqueue failure so Meta webhook retry is not blocked
     if (dedupKey) {
       await redisConnection.del(dedupKey).catch(() => {});
     }
@@ -230,8 +248,7 @@ export const enqueueInboundEvent = async ({
 };
 
 /**
- * Enqueue an outbound Meta message into BullMQ.
- * Never pass accessToken in job payload. Worker fetches from DB by orgId + integrationId.
+ * Enqueue an outbound Meta message onto the org's deterministic outbound shard queue.
  */
 export const enqueueOutboundMessage = async ({
   platform,
@@ -243,6 +260,7 @@ export const enqueueOutboundMessage = async ({
   conversationId = null,
   senderType = 'bot',
   isHandoverMessage = false,
+  mediaType = null,
   priority = 1,
   delay = 0,
 }) => {
@@ -253,16 +271,12 @@ export const enqueueOutboundMessage = async ({
     throw new Error(`[QUEUE ENQUEUE ERROR] Invalid platform: ${platform}`);
   }
 
-  if (senderType === 'bot' && !isHandoverMessage && !conversationId) {
-    console.warn(
-      `[QUEUE WARN] Bot message without conversationId, human-takeover check will be skipped. Org: ${orgId} Recipient: ${recipientId}`
-    );
-  }
-
   const safePriority = normalizePriority(priority);
   const safeDelay = typeof delay === 'number' && delay > 0 ? Math.floor(delay) : 0;
+  const resolvedMediaType = mediaType || detectOutboundMediaType(messagePayload);
+  const targetOutboundQueue = getOutboundQueueForOrg(orgId);
+  const shardIndex = getOrgShardIndex(orgId);
 
-  // Idempotent Job ID: messageId থাকলে স্থায়ী আইডি, না থাকলে ১০ সেকেন্ডের উইন্ডো হ্যাশ
   let jobId;
   if (messageId) {
     const safeMsgId =
@@ -275,17 +289,19 @@ export const enqueueOutboundMessage = async ({
 
   const bypassHumanTakeover = senderType === 'human' || isHandoverMessage === true;
 
-  const job = await outboundQueue.add(
-    `send-${platform}`,
+  const job = await targetOutboundQueue.add(
+    resolvedMediaType === 'image' ? `send-image-${platform}` : `send-${platform}`,
     {
       platform,
       orgId,
+      shardIndex,
       integrationId,
       recipientId,
       messagePayload,
       messageId,
       conversationId,
       senderType,
+      mediaType: resolvedMediaType,
       isHandoverMessage,
       bypassHumanTakeover,
       enqueuedAt: new Date().toISOString(),
@@ -297,7 +313,9 @@ export const enqueueOutboundMessage = async ({
     }
   );
 
-  console.log(`[QUEUE ENQUEUED] Job ID: ${job.id} | Platform: ${platform} | Recipient: ${recipientId}`);
+  console.log(
+    `[OUTBOUND QUEUED] Shard:${shardIndex} | Job:${job.id} | Type:${resolvedMediaType} | Platform:${platform}`
+  );
   return job;
 };
 
@@ -309,9 +327,7 @@ export const cancelAbandonedCartFollowup = async (orgId, conversationId) => {
   const jobId = `abcart-${sanitizeJobIdPart(orgId)}-${sanitizeJobIdPart(conversationId)}`;
   try {
     const existing = await abandonedCartQueue.getJob(jobId);
-    if (existing) {
-      await existing.remove();
-    }
+    if (existing) await existing.remove();
   } catch (err) {
     console.warn(`[ABANDONED CART CANCEL WARN] ${jobId}: ${err.message}`);
   }
@@ -319,7 +335,6 @@ export const cancelAbandonedCartFollowup = async (orgId, conversationId) => {
 
 /**
  * Schedule (or reschedule) a single abandoned-cart follow-up reminder.
- * Clamped strictly inside Meta's 24-hour customer service window (1 min to 20 hours).
  */
 export const scheduleAbandonedCartFollowup = async ({
   orgId,
@@ -336,7 +351,6 @@ export const scheduleAbandonedCartFollowup = async ({
   const delayMs = Math.round(safeMinutes * 60 * 1000);
   const jobId = `abcart-${sanitizeJobIdPart(orgId)}-${sanitizeJobIdPart(conversationId)}`;
 
-  // Reset timer if an older delayed job exists for this conversation
   await cancelAbandonedCartFollowup(orgId, conversationId);
 
   const job = await abandonedCartQueue.add(
@@ -355,8 +369,6 @@ export const scheduleAbandonedCartFollowup = async ({
     }
   );
 
-  console.log(
-    `[ABANDONED CART SCHEDULED] Job ${job.id} | Platform: ${platform} | Delay: ${safeMinutes}m`
-  );
+  console.log(`[ABANDONED CART SCHEDULED] Job ${job.id} | Platform: ${platform} | Delay: ${safeMinutes}m`);
   return job;
 };

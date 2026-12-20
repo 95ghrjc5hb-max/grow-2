@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { supabase } from "../config/supabase.js";
 import { createClient } from "@supabase/supabase-js";
+import {
+  invalidateBotConfigCache,
+  invalidateIntegrationCache,
+  cacheGetJson,
+  cacheSetJson,
+} from "./cacheService.js";
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const ALLOWED_PLATFORMS = new Set(["messenger", "facebook", "instagram", "whatsapp", "shopify"]);
@@ -535,8 +541,10 @@ async function updateAIAgentConfig(workspaceId, payload = {}) {
     : await supabase.from("bot_configs").insert(updateRow);
 
   assertNoError(error, "Failed to update AI agent config");
+  await invalidateBotConfigCache(safeOrgId);
 
   const response = {
+
     model: updateRow.model_name,
     persona: updateRow.persona,
     systemPrompt: updateRow.system_prompt,
@@ -771,12 +779,13 @@ async function disconnectIntegration(workspaceId, provider) {
     throw new ValidationError("Invalid integration provider.");
   }
 
-  const { data: existing, error: fetchErr } = await supabase
+   const { data: existing, error: fetchErr } = await supabase
     .from("integrations")
-    .select("id, credentials")
+    .select("id, page_id, credentials")
     .eq("platform", cleanProvider)
     .eq("org_id", safeOrgId)
     .maybeSingle();
+
 
   assertNoError(fetchErr, "Failed to locate integration");
 
@@ -797,10 +806,18 @@ async function disconnectIntegration(workspaceId, provider) {
       })
       .eq("id", existing.id);
 
-    assertNoError(error, "Failed to disconnect integration");
+     assertNoError(error, "Failed to disconnect integration");
+    await invalidateIntegrationCache(safeOrgId, existing.id, cleanProvider, [
+      existing.page_id,
+      existing.credentials?.phoneNumberId,
+      existing.credentials?.phone_number_id,
+      existing.credentials?.ig_user_id,
+      existing.credentials?.shop_domain,
+    ]);
   }
 
   return null;
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,20 +1146,28 @@ async function getBillingUsage(workspaceId) {
     }
   }
 
-  const [{ count: activeChats }, { count: usedChats }] = await Promise.all([
-    supabase
-      .from("conversations")
-      .select("id", { count: "exact", head: true })
-      .eq("org_id", safeOrgId)
-      .eq("status", "open"),
-    supabase
-      .from("conversations")
-      .select("id", { count: "exact", head: true })
-      .eq("org_id", safeOrgId)
-  ]);
+  const statsCacheKey = `cache:billing_stats:${safeOrgId}`;
+  let chatStats = await cacheGetJson(statsCacheKey);
+  if (!chatStats) {
+    const [{ count: activeChats }, { count: usedChats }] = await Promise.all([
+      supabase
+        .from("conversations")
+        .select("id", { count: "exact", head: true })
+        .eq("org_id", safeOrgId)
+        .eq("status", "open"),
+      supabase
+        .from("conversations")
+        .select("id", { count: "exact", head: true })
+        .eq("org_id", safeOrgId)
+    ]);
+    chatStats = { activeChats: activeChats || 0, chatsThisMonth: usedChats || 0 };
+    await cacheSetJson(statsCacheKey, chatStats, 60);
+  }
 
-    return {
+  return {
+    org_id: safeOrgId,
     meta_plan: billing?.meta_plan || "Grow Free",
+
     meta_status: billing?.meta_status || "active",
     meta_customers_limit: billing?.meta_customers_limit ?? 10,
     meta_customers_used: billing?.meta_customers_used ?? 0,
@@ -1162,9 +1187,10 @@ async function getBillingUsage(workspaceId) {
     ),
     shopify_cycle_start: billing?.shopify_cycle_start || null,
 
-    activeChats: activeChats || 0,
-    chatsThisMonth: usedChats || 0
+      activeChats: chatStats.activeChats || 0,
+    chatsThisMonth: chatStats.chatsThisMonth || 0
   };
+
 
 }
 

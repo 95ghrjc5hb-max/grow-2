@@ -121,12 +121,13 @@ const limiter = rateLimit({
   max: 3000,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => {
-    // FIX 2: Lemon Squeezy webhook keo skip korlam
+   skip: (req) => {
     return (
       req.originalUrl.includes('/webhook') ||
       req.originalUrl.includes('/shopify/callback') ||
-      req.originalUrl.includes('/lemon-squeezy')
+      req.originalUrl.includes('/shopify/chat') ||
+      req.originalUrl.includes('/lemon-squeezy') ||
+      req.path === '/health'
     );
   },
   message: {
@@ -340,6 +341,36 @@ app.get('/', (req, res) => {
   }
   return res.status(200).json({ status: 'online', service: 'GrowCoreBot API', uptime: Math.floor(process.uptime()), timestamp: new Date().toISOString() });
 });
+app.get('/health', async (req, res) => {
+  try {
+    const [{ redisConnection, getQueueHealthSummary }, { getLlmRouterHealth }] = await Promise.all([
+      import('./config/queue.js'),
+      import('./services/llmRouter.js'),
+    ]);
+    const t0 = Date.now();
+    await Promise.race([
+      redisConnection.ping(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Redis ping timeout')), 2000)),
+    ]);
+    const redisLatencyMs = Date.now() - t0;
+    const queues = await getQueueHealthSummary();
+
+    return res.status(200).json({
+      status: 'ok',
+      service: 'GrowCoreBot API',
+      uptimeSec: Math.floor(process.uptime()),
+      redis: { status: 'ok', latencyMs: redisLatencyMs },
+      queues,
+      llm: getLlmRouterHealth(),
+    });
+
+  } catch (err) {
+    return res.status(503).json({
+      status: 'degraded',
+      error: err.message,
+    });
+  }
+});
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 app.get('/robots.txt', (req, res) => res.status(200).send('User-agent: *\nDisallow: /'));
@@ -359,39 +390,65 @@ app.use((err, req, res, next) => {
 });
 
 let embeddedWorkers = [];
+let embeddedStatusTimer = null;
+
+function extractWorkerList(mod, arrayKey, singleKey) {
+  if (Array.isArray(mod?.[arrayKey])) return mod[arrayKey];
+  const single = mod?.[singleKey] || mod?.default;
+  return single ? [single] : [];
+}
 
 const httpServer = app.listen(PORT, async () => {
   console.log(`🚀 [CORE] Dedicated Independent Server processing core live on port ${PORT}`);
   console.log(`🛡  [SECURITY] Strict CORS, Helmet & Rate Limiting Active`);
 
-   if (process.env.RUN_WORKERS !== 'false') {
+  if (process.env.RUN_WORKERS !== 'false') {
     try {
-      const [outboundMod, inboundMod, abandonedMod, billingSyncMod] = await Promise.all([
-        import('./workers/outboundWorker.js'),
-        import('./workers/inboundWorker.js'),
-        import('./workers/abandonedCartWorker.js'),
-        import('./workers/billingSyncWorker.js'),
-      ]);
+      const [queueMod, cacheMod, outboundMod, inboundMod, abandonedMod, billingSyncMod] =
+        await Promise.all([
+          import('./config/queue.js'),
+          import('./services/cacheService.js'),
+          import('./workers/outboundWorker.js'),
+          import('./workers/inboundWorker.js'),
+          import('./workers/abandonedCartWorker.js'),
+          import('./workers/billingSyncWorker.js'),
+        ]);
+
       embeddedWorkers = [
-        outboundMod.outboundWorker || outboundMod.default,
-        inboundMod.inboundWorker || inboundMod.default,
-        abandonedMod.abandonedCartWorker || abandonedMod.default,
-        billingSyncMod.billingSyncWorker || billingSyncMod.default,
+        ...extractWorkerList(outboundMod, 'outboundWorkers', 'outboundWorker'),
+        ...extractWorkerList(inboundMod, 'inboundWorkers', 'inboundWorker'),
+        ...extractWorkerList(abandonedMod, 'abandonedCartWorkers', 'abandonedCartWorker'),
+        ...extractWorkerList(billingSyncMod, 'billingSyncWorkers', 'billingSyncWorker'),
       ].filter((w) => w && typeof w.close === 'function');
 
       if (typeof billingSyncMod.scheduleBillingSyncJob === 'function') {
         await billingSyncMod.scheduleBillingSyncJob();
       }
 
+      if (typeof cacheMod.flushWhatsAppStatusBatch === 'function') {
+        let flushing = false;
+        embeddedStatusTimer = setInterval(async () => {
+          if (flushing || isApiShuttingDown) return;
+          flushing = true;
+          try {
+            await cacheMod.flushWhatsAppStatusBatch(50);
+          } catch (err) {
+            console.warn('[WA STATUS FLUSHER WARN]:', err.message);
+          } finally {
+            flushing = false;
+          }
+        }, 2000);
+        embeddedStatusTimer.unref();
+      }
+
       const queueNames = embeddedWorkers.map((w) => w.name).filter(Boolean);
       console.log(
-        `⚙️  [WORKERS] Embedded BullMQ workers active inside API process: ${queueNames.join(', ')}`
+        `⚙️  [WORKERS] Embedded BullMQ workers active (shards=${queueMod.QUEUE_SHARD_COUNT}): ${queueNames.join(', ')}`
       );
     } catch (err) {
       console.error('🔴 [WORKERS] Failed to start embedded workers:', err.message);
     }
   } else {
-
     console.log(
       '⚡ [CORE] API-only mode active (RUN_WORKERS=false) — BullMQ handled by dedicated Worker service'
     );
@@ -403,6 +460,11 @@ async function shutdownApi(signal) {
   if (isApiShuttingDown) return;
   isApiShuttingDown = true;
   console.log(`🛑 [CORE] Received ${signal} — closing HTTP server...`);
+
+  if (embeddedStatusTimer) {
+    clearInterval(embeddedStatusTimer);
+    embeddedStatusTimer = null;
+  }
 
   const forceTimer = setTimeout(() => {
     console.error('⚠️  [CORE] Shutdown timeout reached, forcing exit.');
@@ -433,3 +495,4 @@ async function shutdownApi(signal) {
 
 process.on('SIGTERM', () => shutdownApi('SIGTERM'));
 process.on('SIGINT', () => shutdownApi('SIGINT'));
+

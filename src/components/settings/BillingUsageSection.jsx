@@ -83,9 +83,11 @@ export default function BillingUsageSection() {
         messagesUsed: 0
     });
 
+    const [orgId, setOrgId] = useState(null);
     const [stats, setStats] = useState({ activeChats: 0, chatsThisMonth: 0 });
     const [invoices, setInvoices] = useState([]);
     const [loading, setLoading] = useState(true);
+
 
     const [activeModal, setActiveModal] = useState(null);
     const [updatingPlan, setUpdatingPlan] = useState(null);
@@ -112,9 +114,13 @@ export default function BillingUsageSection() {
                 settings.getInvoices()
             ]);
 
-            if (usageResult.status === "fulfilled" && usageResult.value?.data) {
+                       if (usageResult.status === "fulfilled" && usageResult.value?.data) {
                 const billingInfo = usageResult.value.data.data || usageResult.value.data;
+                if (billingInfo.org_id) {
+                    setOrgId(billingInfo.org_id);
+                }
                 const metaPlan = billingInfo.meta_plan || billingInfo.metaPlan || "Grow Free";
+
                 const shopifyPlan = billingInfo.shopify_plan || billingInfo.shopifyPlan || "Grow Free";
 
                 setMetaUsage({
@@ -195,43 +201,55 @@ export default function BillingUsageSection() {
             window.history.replaceState({}, "", cleanUrl);
         }
 
-        fetchBillingData();
+           fetchBillingData();
+    }, []);
+
+    useEffect(() => {
+        if (!orgId) return;
 
         const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
         const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+        if (!supabaseUrl || !supabaseKey) return;
 
         let mounted = true;
         let realtimeClient = null;
         let liveChannel = null;
+        let refreshTimer = null;
 
-        if (supabaseUrl && supabaseKey) {
-            import("@supabase/supabase-js").then(({ createClient }) => {
-                if (!mounted) return;
-                realtimeClient = createClient(supabaseUrl, supabaseKey, {
-                    auth: { persistSession: false, autoRefreshToken: false }
-                });
-                liveChannel = realtimeClient
-                    .channel("live-billing-updates")
-                    .on(
-                        "postgres_changes",
-                        { event: "UPDATE", schema: "public", table: "billing_accounts" },
-                        () => {
-                            fetchBillingData();
-                        }
-                    )
-                    .subscribe();
+        import("@supabase/supabase-js").then(({ createClient }) => {
+            if (!mounted) return;
+            realtimeClient = createClient(supabaseUrl, supabaseKey, {
+                auth: { persistSession: false, autoRefreshToken: false }
             });
-        }
+            liveChannel = realtimeClient
+                .channel(`live-billing-updates-${orgId}`)
+                .on(
+                    "postgres_changes",
+                    {
+                        event: "UPDATE",
+                        schema: "public",
+                        table: "billing_accounts",
+                        filter: `org_id=eq.${orgId}`
+                    },
+                    () => {
+                        if (refreshTimer) clearTimeout(refreshTimer);
+                        refreshTimer = setTimeout(() => fetchBillingData(), 1500);
+                    }
+                )
+                .subscribe();
+        });
 
         return () => {
             mounted = false;
+            if (refreshTimer) clearTimeout(refreshTimer);
             if (realtimeClient && liveChannel) {
                 realtimeClient.removeChannel(liveChannel);
             } else if (liveChannel) {
                 liveChannel.unsubscribe();
             }
         };
-    }, []);
+    }, [orgId]);
+
 
     const handleOpenCustomerPortal = async (intent = "portal") => {
         setOpeningPortal(true);

@@ -24,7 +24,8 @@ export default function UnifiedInbox() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const [storeAiActive, setStoreAiActive] = useState(true);
+   const [storeAiActive, setStoreAiActive] = useState(true);
+  const [activeOrgId, setActiveOrgId] = useState(null);
   const [selectedImage, setSelectedImage] = useState(null);
   const [lightboxImage, setLightboxImage] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
@@ -85,11 +86,16 @@ const sortConvsDesc = (convs = []) =>
 
       if (!res.ok) throw new Error("Failed to fetch conversations");
 
-     const data = await res.json();
+         const data = await res.json();
       if (typeof data.store_ai_active === "boolean") {
         setStoreAiActive(data.store_ai_active);
       }
       const rawArray = Array.isArray(data.data) ? data.data : data || [];
+      const resolvedOrgId = data.org_id || rawArray[0]?.org_id || null;
+      if (resolvedOrgId) {
+        setActiveOrgId(resolvedOrgId);
+      }
+
       const convArray = sortConvsDesc(
         rawArray.map((c) => ({
           ...c,
@@ -111,18 +117,22 @@ const sortConvsDesc = (convs = []) =>
     }
   };
 
- // Realtime subscription for incoming/outgoing messages
+  // Tenant-isolated Realtime subscription (receives ONLY this org's messages)
   useEffect(() => {
+    if (!activeOrgId) return;
+
     const channel = supabase
-      .channel("realtime-messages-inbox")
+      .channel(`realtime-messages-inbox-${activeOrgId}`)
       .on(
         "postgres_changes",
         {
           event: "INSERT",
           schema: "public",
           table: "messages",
+          filter: `org_id=eq.${activeOrgId}`,
         },
         (payload) => {
+
           const newMsg = payload.new;
 
          // 1. Update currently selected active chat
@@ -198,13 +208,15 @@ const sortConvsDesc = (convs = []) =>
         );
       }
       )
-      .on(
+          .on(
         "postgres_changes",
         {
           event: "UPDATE",
           schema: "public",
           table: "messages",
+          filter: `org_id=eq.${activeOrgId}`,
         },
+
         (payload) => {
           const updatedMsg = payload.new;
           if (!updatedMsg?.id) return;

@@ -1,10 +1,16 @@
+// saas-backend/controllers/webhookController.js
 import crypto from 'node:crypto';
 import { supabase } from '../config/supabase.js';
+import { redisConnection } from '../config/queue.js';
 import { enqueueInboundEvent } from '../services/queueService.js';
+import {
+  getIntegrationByChannel,
+  invalidateChannelCache,
+  enqueueWhatsAppStatusUpdate,
+} from '../services/cacheService.js';
 
-const SAFE_ID_REGEX = /^[a-zA-Z0-9_.:+-]{1,128}$/;
 const SAFE_DOMAIN_REGEX = /^[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$/i;
-const SAFE_INTEGRATION_COLUMNS = 'id, org_id, platform, page_id, status, is_connected';
+const WEBHOOK_DEDUP_TTL_SEC = 86400; // 24h
 
 // ─── 1. VERIFY (GET) ───
 export const verifyMetaWebhook = (req, res) => {
@@ -51,105 +57,45 @@ function verifyHmacSignature(req) {
   return false;
 }
 
-// ─── 3. DEDUP — insert first, unmark if enqueue fails ───
-async function checkAndMarkProcessed(mid) {
+// ─── 3. REDIS-ONLY ATOMIC DEDUP (Zero Postgres writes on webhook hot path) ───
+function buildDedupKey(platform, mid) {
+  const hash = crypto.createHash('sha256').update(String(mid)).digest('hex').slice(0, 32);
+  return `wh:dedup:${platform}:${hash}`;
+}
+
+async function checkAndMarkProcessed(platform, mid) {
   if (!mid) return false;
-  const cleanMid = String(mid);
   try {
-    const { error } = await supabase.from('processed_webhooks').insert({ mid: cleanMid });
-    if (error) {
-      if (error.code === '23505') return true;
-      console.error('[DEDUP WARN]:', error.message);
-      return false;
-    }
-    return false;
+    const result = await redisConnection.set(
+      buildDedupKey(platform, mid),
+      '1',
+      'EX',
+      WEBHOOK_DEDUP_TTL_SEC,
+      'NX'
+    );
+    return result !== 'OK';
   } catch (e) {
-    console.error('[DEDUP ERROR]:', e.message);
+    // Fail-open on transient Redis hiccup; worker DB idempotency guards against duplicates
+    console.warn('[WEBHOOK DEDUP WARN]:', e.message);
     return false;
   }
 }
 
-async function unmarkProcessed(mid) {
+async function unmarkProcessed(platform, mid) {
   if (!mid) return;
   try {
-    await supabase.from('processed_webhooks').delete().eq('mid', String(mid));
+    await redisConnection.del(buildDedupKey(platform, mid));
   } catch {}
 }
 
-// ─── 4. SCALABLE INTEGRATION LOOKUP (Zero full-table scan, Zero access_token loaded) ───
-function isActive(integration) {
-  if (!integration) return false;
-  if (integration.is_connected === false) return false;
-  if (integration.status === 'disconnected' || integration.status === 'needs_reauth') return false;
-  return true;
-}
-
-async function findIntegration(platform, candidateIds = []) {
-  const validIds = [
-    ...new Set(
-      candidateIds
-        .filter(Boolean)
-        .map((id) => String(id).trim())
-        .filter((id) => SAFE_ID_REGEX.test(id))
-    )
-  ];
-
-  if (validIds.length === 0) return null;
-
-  // Step A: Fast indexed lookup by page_id
-  const { data: pageMatches } = await supabase
-    .from('integrations')
-    .select(SAFE_INTEGRATION_COLUMNS)
-    .eq('platform', platform)
-    .in('page_id', validIds)
-    .limit(5);
-
-  if (Array.isArray(pageMatches)) {
-    const activePageMatch = pageMatches.find(isActive);
-    if (activePageMatch) return activePageMatch;
-  }
-
-  // Step B: Targeted DB-level JSONB lookup (never loads full table or tokens into RAM)
-  const jsonbFields =
-    platform === 'whatsapp'
-      ? ['phone_number_id', 'phoneNumberId', 'wabaId']
-      : platform === 'instagram'
-        ? ['ig_user_id', 'igUserId', 'instagram_id', 'instagramId', 'page_id', 'pageId']
-        : ['page_id', 'pageId'];
-
-  const orFilters = [];
-  for (const id of validIds) {
-    for (const field of jsonbFields) {
-      orFilters.push(`credentials->>${field}.eq.${id}`);
-    }
-  }
-
-  if (orFilters.length > 0) {
-    const { data: jsonMatches, error: jsonErr } = await supabase
-      .from('integrations')
-      .select(SAFE_INTEGRATION_COLUMNS)
-      .eq('platform', platform)
-      .or(orFilters.join(','))
-      .limit(5);
-
-    if (!jsonErr && Array.isArray(jsonMatches)) {
-      const activeJsonMatch = jsonMatches.find(isActive);
-      if (activeJsonMatch) return activeJsonMatch;
-    }
-  }
-
-  return null;
-}
-
+// ─── 4. CACHED INTEGRATION LOOKUP ───
 async function findIntegrationForPageObject(candidateIds) {
-  let integ = await findIntegration('messenger', candidateIds);
-  if (integ) return integ;
-  integ = await findIntegration('instagram', candidateIds);
-  if (integ) return integ;
-  return null;
+  const messengerInt = await getIntegrationByChannel('messenger', candidateIds);
+  if (messengerInt) return messengerInt;
+  return getIntegrationByChannel('instagram', candidateIds);
 }
 
-// ─── 5. MAIN HANDLER — THIN, 200 ACK FIRST ───
+// ─── 5. MAIN HANDLER — THIN, ZERO-DB HOT PATH, 200 ACK FIRST ───
 export const handleMetaWebhook = async (req, res) => {
   if (!req.headers['x-hub-signature-256']) {
     return res.status(401).json({ error: 'Missing x-hub-signature-256' });
@@ -158,6 +104,7 @@ export const handleMetaWebhook = async (req, res) => {
     return res.status(403).json({ error: 'Invalid HMAC signature' });
   }
 
+  // Always ACK immediately (never return 429 to Meta webhooks)
   res.status(200).send('EVENT_RECEIVED');
 
   const body = req.body;
@@ -173,33 +120,35 @@ export const handleMetaWebhook = async (req, res) => {
           const value = change.value || {};
           const phoneNumberId = value.metadata?.phone_number_id;
 
-          if (Array.isArray(value.statuses)) {
+          // Offload delivery/read/failed statuses to Redis batch buffer (zero DB calls here)
+          if (Array.isArray(value.statuses) && value.statuses.length > 0) {
             for (const st of value.statuses) {
-              if (st.id && st.status) {
-                const patch = { status: st.status };
-                if (st.status === 'failed' && st.errors?.[0]) {
-                  patch.error =
-                    st.errors[0].title || st.errors[0].message || 'WhatsApp delivery failed';
-                }
-                await supabase
-                  .from('messages')
-                  .update(patch)
-                  .eq('platform_message_id', st.id);
-              }
+              if (!st?.id || !st?.status || st.status === 'sent') continue;
+              const errMsg =
+                st.status === 'failed' && st.errors?.[0]
+                  ? st.errors[0].title || st.errors[0].message || 'WhatsApp delivery failed'
+                  : null;
+              await enqueueWhatsAppStatusUpdate({ id: st.id, status: st.status, error: errMsg });
             }
           }
 
           const messages = value.messages;
           if (!Array.isArray(messages) || messages.length === 0) continue;
 
+          const integration = await getIntegrationByChannel('whatsapp', [phoneNumberId, wabaId]);
+          if (!integration) {
+            console.warn(`[DROPPED] No WhatsApp integration for ${phoneNumberId}`);
+            continue;
+          }
+
           for (const msg of messages) {
             const platformMessageId = msg.id || null;
             const replyToMessageId = msg.context?.id || null;
-            if (await checkAndMarkProcessed(platformMessageId)) continue;
+            if (await checkAndMarkProcessed('whatsapp', platformMessageId)) continue;
 
             const senderId = msg.from;
             if (!senderId) {
-              await unmarkProcessed(platformMessageId);
+              await unmarkProcessed('whatsapp', platformMessageId);
               continue;
             }
 
@@ -237,14 +186,7 @@ export const handleMetaWebhook = async (req, res) => {
             }
 
             if (!messageText && !audioMediaId && !imageUrl) {
-              await unmarkProcessed(platformMessageId);
-              continue;
-            }
-
-            const integration = await findIntegration('whatsapp', [phoneNumberId, wabaId]);
-            if (!integration) {
-              console.warn(`[DROPPED] No WhatsApp integration for ${phoneNumberId}`);
-              await unmarkProcessed(platformMessageId);
+              await unmarkProcessed('whatsapp', platformMessageId);
               continue;
             }
 
@@ -261,11 +203,11 @@ export const handleMetaWebhook = async (req, res) => {
                 audioMediaId,
                 platformMessageId,
                 replyToMessageId,
-                rawEvent: { entryId: entry.id, field: change.field }
+                rawEvent: { entryId: entry.id, field: change.field },
               });
             } catch (e) {
               console.error('[ENQUEUE FAIL] WhatsApp, unmarking for retry:', e.message);
-              await unmarkProcessed(platformMessageId);
+              await unmarkProcessed('whatsapp', platformMessageId);
             }
           }
         }
@@ -289,17 +231,18 @@ export const handleMetaWebhook = async (req, res) => {
         if (events.length === 0) continue;
 
         for (const evt of events) {
-          if (evt.message?.is_echo) continue;
+          // Drop noise immediately in RAM (echoes, read receipts, delivery receipts, reactions)
+          if (evt.delivery || evt.read || evt.reaction || evt.message?.is_echo) continue;
           if (!evt.message && !evt.postback) continue;
-
-         const platformMessageId = evt.message?.mid || evt.postback?.mid || null;
-          const replyToMessageId = evt.message?.reply_to?.mid || null;
-          if (platformMessageId && (await checkAndMarkProcessed(platformMessageId))) continue;
 
           const senderId = evt.sender?.id;
           const recipientId = evt.recipient?.id;
-          if (!senderId) {
-            await unmarkProcessed(platformMessageId);
+          if (!senderId) continue;
+
+          const dedupPlatform = isInstagramObject ? 'instagram' : 'messenger';
+          const platformMessageId = evt.message?.mid || evt.postback?.mid || null;
+          const replyToMessageId = evt.message?.reply_to?.mid || null;
+          if (platformMessageId && (await checkAndMarkProcessed(dedupPlatform, platformMessageId))) {
             continue;
           }
 
@@ -323,7 +266,7 @@ export const handleMetaWebhook = async (req, res) => {
             if (attachments.length > 0) {
               messageText = `[${attachments[0].type}]`;
             } else {
-              await unmarkProcessed(platformMessageId);
+              await unmarkProcessed(dedupPlatform, platformMessageId);
               continue;
             }
           }
@@ -333,7 +276,7 @@ export const handleMetaWebhook = async (req, res) => {
           let targetPlatform = 'messenger';
 
           if (isInstagramObject) {
-            integration = await findIntegration('instagram', [recipientId, entryId]);
+            integration = await getIntegrationByChannel('instagram', [recipientId, entryId]);
             targetPlatform = 'instagram';
           } else {
             integration = await findIntegrationForPageObject([recipientId, entryId]);
@@ -342,7 +285,7 @@ export const handleMetaWebhook = async (req, res) => {
 
           if (!integration) {
             console.warn(`[DROPPED] No integration for recipient=${recipientId} entry=${entryId}`);
-            await unmarkProcessed(platformMessageId);
+            await unmarkProcessed(dedupPlatform, platformMessageId);
             continue;
           }
 
@@ -359,11 +302,11 @@ export const handleMetaWebhook = async (req, res) => {
               audioMediaId: null,
               platformMessageId,
               replyToMessageId,
-              rawEvent: { entryId }
+              rawEvent: { entryId },
             });
           } catch (e) {
             console.error('[ENQUEUE FAIL] Messenger/IG, unmarking:', e.message);
-            await unmarkProcessed(platformMessageId);
+            await unmarkProcessed(dedupPlatform, platformMessageId);
           }
         }
       }
@@ -377,7 +320,7 @@ export const handleWebhook = handleMetaWebhook;
 // ─── 6. GDPR (Shopify Mandatory Webhooks) ───
 export const handleCustomerDataRequest = async (req, res) => {
   try {
-    console.log(`[GDPR] Customer data request received`);
+    console.log('[GDPR] Customer data request received');
     return res.status(200).json({ success: true });
   } catch {
     return res.status(200).send('OK');
@@ -386,7 +329,7 @@ export const handleCustomerDataRequest = async (req, res) => {
 
 export const handleCustomerRedact = async (req, res) => {
   try {
-    console.log(`[GDPR] Customer redact received`);
+    console.log('[GDPR] Customer redact received');
     return res.status(200).json({ success: true });
   } catch {
     return res.status(200).send('OK');
@@ -402,10 +345,9 @@ export const handleShopRedact = async (req, res) => {
     console.log(`[GDPR] Shop redact for ${rawDomain}`);
 
     if (rawDomain && SAFE_DOMAIN_REGEX.test(rawDomain)) {
-      // Exact DB-level match only (prevents disconnecting unrelated stores)
       const { data: matches } = await supabase
         .from('integrations')
-        .select('id, credentials')
+        .select('id, platform, page_id, credentials')
         .or(
           `page_id.eq.${rawDomain},credentials->>shop_domain.eq.${rawDomain},credentials->>shopDomain.eq.${rawDomain},credentials->>shop.eq.${rawDomain}`
         );
@@ -423,9 +365,11 @@ export const handleShopRedact = async (req, res) => {
             is_connected: false,
             access_token: null,
             credentials: cleanedCreds,
-            updated_at: new Date()
+            updated_at: new Date(),
           })
           .eq('id', integ.id);
+
+        await invalidateChannelCache(integ.platform || 'shopify', [rawDomain, integ.page_id]);
       }
     }
 
