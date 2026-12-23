@@ -41,7 +41,7 @@ api.interceptors.request.use((config) => {
   }
 
   const workspaceId = localStorage.getItem("grow_active_workspace_id");
-  if (workspaceId) {
+  if (workspaceId && workspaceId !== "undefined" && workspaceId !== "null") {
     config.headers["X-Workspace-Id"] = workspaceId;
   }
 
@@ -53,16 +53,25 @@ api.interceptors.response.use(
   (response) => response.data,
   (error) => {
     const status = error.response?.status;
+    const code = error.response?.data?.code;
     const message = error.response?.data?.error || error.response?.data?.message || error.message || "Something went wrong";
+
+    if (status === 403 && code === "WORKSPACE_ACCESS_DENIED") {
+      if (localStorage.getItem("grow_active_workspace_id")) {
+        localStorage.removeItem("grow_active_workspace_id");
+        window.location.reload();
+      }
+    }
 
     if (status === 401) {
       localStorage.removeItem("token");
       window.dispatchEvent(new CustomEvent("grow:unauthorized"));
     }
 
-    return Promise.reject({ status, message });
+    return Promise.reject({ status, code, message });
   }
 );
+
 
 // All /api/v1/settings/* endpoints
 export const settings = {

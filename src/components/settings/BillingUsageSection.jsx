@@ -13,6 +13,7 @@ import {
     CheckCircle2
 } from "lucide-react";
 import { settings } from "../../api/GrowClient";
+import { supabase } from "../../supabaseClient";
 import { SectionCard, Badge, Button, SectionSkeleton } from "./ui/SettingsPrimitives";
 
 const isFreePlanName = (plan) => !plan || String(plan).trim().toLowerCase().includes("free");
@@ -204,51 +205,33 @@ export default function BillingUsageSection() {
            fetchBillingData();
     }, []);
 
-    useEffect(() => {
+      useEffect(() => {
         if (!orgId) return;
 
-        const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-        const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
-        if (!supabaseUrl || !supabaseKey) return;
-
-        let mounted = true;
-        let realtimeClient = null;
-        let liveChannel = null;
         let refreshTimer = null;
-
-        import("@supabase/supabase-js").then(({ createClient }) => {
-            if (!mounted) return;
-            realtimeClient = createClient(supabaseUrl, supabaseKey, {
-                auth: { persistSession: false, autoRefreshToken: false }
-            });
-            liveChannel = realtimeClient
-                .channel(`live-billing-updates-${orgId}`)
-                .on(
-                    "postgres_changes",
-                    {
-                        event: "UPDATE",
-                        schema: "public",
-                        table: "billing_accounts",
-                        filter: `org_id=eq.${orgId}`
-                    },
-                    () => {
-                        if (refreshTimer) clearTimeout(refreshTimer);
-                        refreshTimer = setTimeout(() => fetchBillingData(), 1500);
-                    }
-                )
-                .subscribe();
-        });
+        const liveChannel = supabase
+            .channel(`live-billing-updates-${orgId}`)
+            .on(
+                "postgres_changes",
+                {
+                    event: "UPDATE",
+                    schema: "public",
+                    table: "billing_accounts",
+                    filter: `org_id=eq.${orgId}`
+                },
+                () => {
+                    if (refreshTimer) clearTimeout(refreshTimer);
+                    refreshTimer = setTimeout(() => fetchBillingData(), 1500);
+                }
+            )
+            .subscribe();
 
         return () => {
-            mounted = false;
             if (refreshTimer) clearTimeout(refreshTimer);
-            if (realtimeClient && liveChannel) {
-                realtimeClient.removeChannel(liveChannel);
-            } else if (liveChannel) {
-                liveChannel.unsubscribe();
-            }
+            supabase.removeChannel(liveChannel);
         };
     }, [orgId]);
+
 
 
     const handleOpenCustomerPortal = async (intent = "portal") => {

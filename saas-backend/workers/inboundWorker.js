@@ -33,8 +33,11 @@ import {
 } from '../services/cacheService.js';
 import {
   checkInboundOrgFairness,
+  checkInboundSenderRateLimit,
+  shouldSendHandoverAlert,
   getAssignedShardIndices,
 } from '../services/rateLimitService.js';
+
 
 const INBOUND_CONCURRENCY = Math.min(
   Math.max(Number.parseInt(process.env.INBOUND_WORKER_CONCURRENCY || '10', 10) || 10, 1),
@@ -460,8 +463,16 @@ async function processInboundJob(job, token) {
     }
   }
 
+  // 0A2. Per-Sender Anti-Spam Shield (prevents one sender from burning LLM tokens / fairness budget)
+  const senderCheck = await checkInboundSenderRateLimit(orgId, platform, senderId);
+  if (!senderCheck.allowed) {
+    console.warn(`[INBOUND SPAM BLOCKED] Org:${orgId} ${platform}:${senderId} exceeded sender RPM.`);
+    return { status: 'skipped', reason: 'sender_rate_limited' };
+  }
+
   // 0B. Per-Org Fairness Gate (prevents 1 viral shop from starving other shops)
   const fairness = await checkInboundOrgFairness(orgId);
+
   if (!fairness.allowed && token) {
     const jitter = Math.floor(Math.random() * 400);
     await job.moveToDelayed(Date.now() + fairness.retryAfterMs + jitter, token);
@@ -917,9 +928,10 @@ async function processInboundJob(job, token) {
 
     const isHandover = Boolean(aiResponse?.handover);
 
-    // 13. Send Handover Alert if Triggered
-    if (isHandover) {
+        // 13. Send Handover Alert if Triggered (with 10-min per-conversation cooldown)
+    if (isHandover && (await shouldSendHandoverAlert(orgId, conv.id))) {
       const reasonLine = aiResponse?.handoverReason ? `\n*Reason:* ${aiResponse.handoverReason}` : '';
+
       await sendAlertToChannels(
         orgId,
         'notifyOnHandover',

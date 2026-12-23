@@ -6,7 +6,7 @@ import {
 } from '../services/lemonSqueezyService.js';
 import { sendSubscriptionEventEmail } from '../services/emailService.js';
 import { supabase } from '../config/supabase.js';
-
+import { redisConnection } from '../config/queue.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -18,9 +18,11 @@ function verifyLemonSqueezySignature(req) {
         return false;
     }
 
-    const rawPayload = req.rawBody
-        ? Buffer.from(req.rawBody)
-        : Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+     if (!req.rawBody) {
+        return false;
+    }
+    const rawPayload = Buffer.from(req.rawBody);
+
 
     const digest = crypto
         .createHmac('sha256', secret)
@@ -82,12 +84,16 @@ export const createCheckoutSession = async (req, res) => {
         const normalizedPlan = String(requestedPlan).toLowerCase();
 
         let variantId;
+        let canonicalPlanName = requestedPlan;
         if (normalizedPlan.includes('pro')) {
             variantId = process.env.LEMON_SQUEEZY_PRO_VARIANT_ID;
+            canonicalPlanName = 'Grow Pro';
         } else if (normalizedPlan.includes('premium')) {
             variantId = process.env.LEMON_SQUEEZY_PREMIUM_VARIANT_ID;
+            canonicalPlanName = 'Grow Premium';
         } else if (normalizedPlan.includes('unlimited')) {
             variantId = process.env.LEMON_SQUEEZY_UNLIMITED_VARIANT_ID;
+            canonicalPlanName = 'Grow Unlimited';
         }
 
         if (!variantId) {
@@ -101,8 +107,9 @@ export const createCheckoutSession = async (req, res) => {
             variantId,
             workspaceId: activeWorkspaceId,
             userEmail,
-            planName: requestedPlan
+            planName: canonicalPlanName
         });
+
 
         if (!checkoutUrl) {
             return res.status(500).json({
@@ -192,7 +199,11 @@ export const createCustomerPortalSession = async (req, res) => {
 
 // LEMON SQUEEZY WEBHOOK HANDLER (ENTERPRISE HMAC-VERIFIED)
 export const handleLemonSqueezyWebhook = async (req, res) => {
+    let webhookDedupKey = null;
+    let dedupLockAcquired = false;
+
     try {
+
         // 1. CRITICAL SECURITY: Verify Lemon Squeezy HMAC-SHA256 signature
         if (!verifyLemonSqueezySignature(req)) {
             console.warn('[SECURITY] Rejected forged Lemon Squeezy webhook (invalid X-Signature).');
@@ -214,11 +225,33 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
             'order_created'
         ];
 
-        if (!validEvents.includes(eventName)) {
+               if (!validEvents.includes(eventName)) {
             return res.status(200).json({ success: true, message: 'Event ignored.' });
         }
 
+        // Ignore non-paid order_created events (e.g. pending, failed, refunded)
+        if (eventName === 'order_created') {
+            const orderStatus = String(event?.data?.attributes?.status || '').toLowerCase();
+            if (orderStatus !== 'paid') {
+                return res.status(200).json({ success: true, message: `Ignored order_created with status=${orderStatus}.` });
+            }
+        }
+
+        // 1B. Replay / duplicate webhook delivery guard (prevents duplicate quota resets)
+        const dedupSeed = `${eventName}:${event?.data?.id || ''}:${event?.data?.attributes?.updated_at || event?.data?.attributes?.created_at || ''}`;
+        webhookDedupKey = `ls:wh:dedup:${crypto.createHash('sha256').update(dedupSeed).digest('hex').slice(0, 32)}`;
+        try {
+            const locked = await redisConnection.set(webhookDedupKey, '1', 'EX', 86400 * 7, 'NX');
+            if (locked !== 'OK') {
+                return res.status(200).json({ success: true, message: 'Duplicate webhook ignored.' });
+            }
+            dedupLockAcquired = true;
+        } catch (dedupErr) {
+            console.warn('[Lemon Squeezy Dedup Warn]:', dedupErr.message);
+        }
+
         // 2. Extract metadata & IDs (correctly distinguishes subscription vs invoice vs order payloads)
+
         const customData = event?.meta?.custom_data || {};
         const attrs = event?.data?.attributes || {};
         const resourceType = String(event?.data?.type || '').toLowerCase();
@@ -428,10 +461,14 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
                 .select();
         }
 
-        if (dbResult.error) {
+               if (dbResult.error) {
+            if (dedupLockAcquired && webhookDedupKey) {
+                await redisConnection.del(webhookDedupKey).catch(() => {});
+            }
             console.error('[Supabase DB Error] Failed to update billing accounts:', dbResult.error.message);
             return res.status(500).json({ success: false, error: 'Database update failed.' });
         }
+
 
         // 7. Mid-Month Renew/Upgrade Double-Billing Protection:
         // If a brand-new active subscription replaced an older active/past_due one, cancel the old sub immediately
@@ -480,7 +517,11 @@ export const handleLemonSqueezyWebhook = async (req, res) => {
         console.log(`[Success] Billing updated for workspace: ${workspaceId} | Status: ${targetStatus} | Plan: ${targetPlan}`);
         return res.status(200).json({ success: true, message: 'Billing updated successfully.' });
     } catch (error) {
+        if (dedupLockAcquired && webhookDedupKey) {
+            await redisConnection.del(webhookDedupKey).catch(() => {});
+        }
         console.error('[Webhook Error] Processing failed:', error.message);
         return res.status(500).json({ success: false, error: 'Internal Server Error' });
     }
+
 };

@@ -1,19 +1,13 @@
 import crypto from 'node:crypto';
 import supabase from '../config/supabase.js';
+import { redisConnection } from '../config/queue.js';
 import { encryptToken } from '../utils/tokenCrypto.js';
+import { invalidateIntegrationCache } from '../services/cacheService.js';
 
 const ALLOWED_PLATFORMS = new Set(['messenger', 'facebook', 'instagram', 'whatsapp']);
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const FRONTEND_ORIGIN = (process.env.FRONTEND_URL || 'https://growcorebot.com').replace(/\/+$/, '');
 
-// Single-use state store (Replay Attack Protection): stateToken -> expiresAt
-const usedStates = new Map();
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, exp] of usedStates.entries()) {
-    if (now > exp) usedStates.delete(key);
-  }
-}, 5 * 60 * 1000).unref();
 
 class SafeUserError extends Error {
   constructor(message) {
@@ -56,7 +50,8 @@ function signOAuthState(platform, orgId) {
   return `${payload}.${sig}`;
 }
 
-function verifyOAuthState(stateToken) {
+async function verifyOAuthState(stateToken) {
+
   if (!stateToken || typeof stateToken !== 'string') {
     throw new SafeUserError('Missing OAuth state token. Please try connecting again.');
   }
@@ -95,14 +90,17 @@ function verifyOAuthState(stateToken) {
     throw new SafeUserError('Invalid OAuth session payload.');
   }
 
-  // Single-use enforcement (prevents replay attacks)
-  if (usedStates.has(decoded)) {
+  // Distributed Redis single-use enforcement (safe across restarts & multiple replicas)
+  const nonceKey = `oauth:used:${crypto.createHash('sha256').update(decoded).digest('hex').slice(0, 32)}`;
+  const ttlMs = Math.max(data.exp - Date.now(), 60_000);
+  const consumed = await redisConnection.set(nonceKey, '1', 'PX', ttlMs, 'NX');
+  if (consumed !== 'OK') {
     throw new SafeUserError('This OAuth session was already used. Please try connecting again.');
   }
-  usedStates.set(decoded, data.exp);
 
   return { platform: data.p, orgId: data.o };
 }
+
 
 // Helper: Subscribe webhook with 1 automatic retry after 2 seconds
 async function subscribeWebhookWithRetry(url, fetchOptions, label) {
@@ -164,8 +162,9 @@ export const handleMetaCallback = async (req, res) => {
       return res.status(400).send('Missing OAuth code or state parameters.');
     }
 
-    const { platform, orgId } = verifyOAuthState(state);
+        const { platform, orgId } = await verifyOAuthState(state);
     if (platform !== 'messenger' && platform !== 'facebook') {
+
       throw new SafeUserError('Invalid platform for Meta callback.');
     }
 
@@ -255,7 +254,10 @@ export const handleMetaCallback = async (req, res) => {
 
     if (error) throw error;
 
+    await invalidateIntegrationCache(orgId, null, platform, [connectedPage.id]);
+
     res.setHeader(
+
       'Content-Security-Policy',
       "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline';"
     );
@@ -310,8 +312,9 @@ export const handleInstagramCallback = async (req, res) => {
       return res.status(400).send('Missing OAuth code or state parameter from Instagram.');
     }
 
-    const { platform, orgId } = verifyOAuthState(state);
+    const { platform, orgId } = await verifyOAuthState(state);
     if (platform !== 'instagram') {
+
       throw new SafeUserError('Invalid platform for Instagram callback.');
     }
 
@@ -391,7 +394,10 @@ export const handleInstagramCallback = async (req, res) => {
 
     if (upsertErr) throw upsertErr;
 
+    await invalidateIntegrationCache(orgId, null, 'instagram', [instagramUserId, finalInstagramId]);
+
     res.setHeader(
+
       'Content-Security-Policy',
       "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline';"
     );

@@ -225,3 +225,70 @@ export async function setOutboundChannelCooldown({
     console.warn('[OUTBOUND COOLDOWN WARN]:', err.message);
   }
 }
+
+const INBOUND_SENDER_LIMIT_PER_MIN = Math.max(
+  Number.parseInt(process.env.INBOUND_SENDER_RPM || '15', 10) || 15,
+  3
+);
+
+const SHOPIFY_ORG_CHAT_RPM = Math.max(
+  Number.parseInt(process.env.SHOPIFY_SHOP_CHAT_RPM || '120', 10) || 120,
+  20
+);
+
+/**
+ * Per-customer inbound anti-spam guard (limits single-sender LLM token burn)
+ */
+export async function checkInboundSenderRateLimit(orgId, platform, senderId) {
+  if (!orgId || !platform || !senderId) return { allowed: true };
+  const key = `rl:in:{${orgId}}:sender:${platform}:${senderId}`;
+  try {
+    const res = await redisConnection.eval(
+      SINGLE_WINDOW_LIMIT_LUA,
+      1,
+      key,
+      String(INBOUND_SENDER_LIMIT_PER_MIN),
+      '60000'
+    );
+    return { allowed: Number(res?.[0]) === 1 };
+  } catch (err) {
+    console.warn('[RATE LIMIT SENDER WARN] Fail-open:', err.message);
+    return { allowed: true };
+  }
+}
+
+/**
+ * Cooldown (10 min per conversation) to avoid Slack/Discord handover alert floods
+ */
+export async function shouldSendHandoverAlert(orgId, conversationId, cooldownSec = 600) {
+  if (!orgId || !conversationId) return true;
+  const key = `alert:cool:{${orgId}}:handover:${conversationId}`;
+  try {
+    const ok = await redisConnection.set(key, '1', 'EX', cooldownSec, 'NX');
+    return ok === 'OK';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Verified per-org Shopify storefront chat limiter (atomic Lua, immune to fake shop names)
+ */
+export async function checkShopifyOrgChatRateLimit(orgId) {
+  if (!orgId) return { allowed: true };
+  const key = `rl:shopify:org:{${orgId}}`;
+  try {
+    const res = await redisConnection.eval(
+      SINGLE_WINDOW_LIMIT_LUA,
+      1,
+      key,
+      String(SHOPIFY_ORG_CHAT_RPM),
+      '60000'
+    );
+    return { allowed: Number(res?.[0]) === 1 };
+  } catch (err) {
+    console.warn('[SHOPIFY ORG RATE LIMIT WARN] Fail-open:', err.message);
+    return { allowed: true };
+  }
+}
+

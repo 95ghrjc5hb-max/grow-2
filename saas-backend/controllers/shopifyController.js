@@ -16,6 +16,8 @@ import {
   invalidateIntegrationCache,
   invalidateProductsCache,
 } from '../services/cacheService.js';
+import { checkShopifyOrgChatRateLimit } from '../services/rateLimitService.js';
+
 
 
 const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-07';
@@ -240,24 +242,23 @@ async function resolveOrgIdFromSupabaseToken(jwtToken) {
 
   const userId = userData.user.id;
 
-  const { data: member } = await supabase
+  const { data: member, error: memberError } = await supabase
     .from('organization_members')
     .select('org_id')
     .eq('user_id', userId)
+    .eq('status', 'active')
     .order('created_at', { ascending: true })
     .limit(1)
     .maybeSingle();
 
-  if (member?.org_id) return member.org_id;
+  if (memberError) {
+    console.error('[shopifyController] Membership lookup failed:', memberError.message);
+    return null;
+  }
 
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('org_id')
-    .eq('id', userId)
-    .maybeSingle();
-
-  return profile?.org_id || null;
+  return member?.org_id || null;
 }
+
 
 
 async function buildSignedBillingReturnUrl(workspaceId, planConfig) {
@@ -627,9 +628,20 @@ export const handleStorefrontChat = async (req, res) => {
         reply: 'This store has not configured the AI Assistant yet. Please connect your store from the Grow Dashboard.'
       });
     }
-    const targetOrgId = integ.org_id;
+      const targetOrgId = integ.org_id;
+
+    // Verified per-org storefront rate limit (atomic Lua, immune to fake shop names & rotating-IP bots)
+    const orgRl = await checkShopifyOrgChatRateLimit(targetOrgId);
+    if (!orgRl.allowed) {
+      return res.status(429).json({
+        success: false,
+        code: 'RATE_LIMITED',
+        error: 'Too many requests',
+      });
+    }
 
     // Unified Inbox Integration (Sync Visitor & Conversation with draft_order + draft_version state)
+
     const visitorId = String(session_id || req.ip || `shopify_guest_${Date.now()}`).slice(0, 128);
     const displayName = String(customer_name || `Shopify Visitor (${visitorId.slice(-4)})`).slice(0, 100);
 
@@ -736,8 +748,9 @@ export const handleStorefrontChat = async (req, res) => {
     const products = await getStoreProductsCached(targetOrgId);
 
 
-    let finalHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-8) : [];
-    if (finalHistory.length === 0 && conv?.id) {
+       // SECURITY: Never trust client-supplied conversationHistory (prevents prompt/assistant poisoning)
+    let finalHistory = [];
+    if (conv?.id) {
       let histQuery = supabase
         .from('messages')
         .select('sender, content')
@@ -754,17 +767,8 @@ export const handleStorefrontChat = async (req, res) => {
         direction: m.sender === 'customer' ? 'incoming' : 'outgoing',
         message: m.content
       }));
-    } else if (finalHistory.length > 0 && effectiveMessage) {
-      const lastHist = finalHistory[finalHistory.length - 1];
-      const isUserTurn =
-        lastHist?.role === 'user' ||
-        lastHist?.direction === 'incoming' ||
-        lastHist?.sender === 'customer';
-      const lastText = String(lastHist?.content || lastHist?.message || '').trim();
-      if (isUserTurn && lastText === effectiveMessage) {
-        finalHistory = finalHistory.slice(0, -1);
-      }
     }
+
 
     // Load active agent state & modifiable pending order
     const rawConvDraft =

@@ -50,7 +50,7 @@ export const AGENT_TOOL_SCHEMAS = [
           type: 'string',
           enum: ['create_new', 'update_pending'],
           description:
-            'Use "update_pending" ONLY when modifying an existing pending order from RECENT_PENDING_ORDER. Use "create_new" for a new order.',
+                    'Use "update_pending" ONLY when modifying an existing pending order from [PENDING_ORDER]. Use "create_new" for a new order.',
         },
       add_items: {
           type: 'array',
@@ -139,7 +139,7 @@ export const AGENT_TOOL_SCHEMAS = [
        use_saved_profile: {
           type: 'boolean',
           description:
-            'Defaults to true for returning customers to auto-fill missing details from [RETURNING_VIP_PROFILE]. Set false ONLY if the customer explicitly says they do not want to reuse their previous details.',
+                   'Defaults to true for returning customers to auto-fill missing details from [VIP_PROFILE]. Set false ONLY if the customer explicitly says they do not want to reuse their previous details.',
         },
      clear_cart: {
           type: 'boolean',
@@ -762,7 +762,8 @@ export async function executeAgentTool(toolName, args = {}, ctx) {
             ? 'Matching product(s) found, but currently OUT OF STOCK (in_stock=false). Clearly tell the customer it is unavailable in their active language; do not ask for photos or add to cart.'
             : compactProducts.length > 1
               ? 'Multiple products matched. List their exact names, prices, and stock availability clearly in the customer active language and ask which one they want.'
-              : 'Single exact match found.',
+                            : 'Single exact match found. Share its details/price/availability and immediately ask for the store REQUIRED fields to confirm the order (or if they want to add more items; do not ask "add to cart?").',
+
     };
   }
 

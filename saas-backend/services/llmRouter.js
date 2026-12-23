@@ -208,12 +208,13 @@ export function tryRuleBasedFastReply({
   const botLang = String(botConfig?.bot_language || 'auto').trim().toLowerCase();
   if (botLang !== 'auto' && botLang !== 'en') return null;
 
-  if (EN_GREETING_RE.test(text)) {
+   if (EN_GREETING_RE.test(text)) {
     return {
-      reply: 'Hello! Welcome to our store. How can I help you today?',
+      reply: 'Hello! Which product would you like to order? Please share the exact product name or a photo.',
       rule: 'greeting_en',
     };
   }
+
 
   if (EN_THANKS_RE.test(text)) {
     return {
@@ -264,10 +265,20 @@ export function classifyTurnComplexity({
   const msg = String(customerMessage || '').trim();
   if (msg.length > 90) return 'large';
   if (COMPLEX_INTENT_RE.test(msg)) return 'large';
+    // Checkout details sent right after product discovery (commas/digits) -> Large model for accurate update_cart
+  if (
+    state?.stage === 'DISCOVERY' &&
+    Array.isArray(state?.last_suggested_products) &&
+    state.last_suggested_products.length > 0 &&
+    /,|\p{Nd}/u.test(msg)
+  ) {
+    return 'large';
+  }
   // Any international phone-number-like sequence (Unicode digits) or multi-line address -> Large model
   if (/\p{Nd}{7,}/u.test(msg) || msg.includes('\n')) return 'large';
 
   return 'small';
+
 }
 
 // ─── 5. SMART AGENT WATERFALL ROUTER (GROQ -> CEREBRAS -> GEMINI WITH 429 COOLDOWN) ───

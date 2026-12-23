@@ -121,15 +121,17 @@ const limiter = rateLimit({
   max: 3000,
   standardHeaders: true,
   legacyHeaders: false,
-   skip: (req) => {
+  skip: (req) => {
+    const cleanPath = (req.originalUrl || '').split('?')[0];
     return (
-      req.originalUrl.includes('/webhook') ||
-      req.originalUrl.includes('/shopify/callback') ||
-      req.originalUrl.includes('/shopify/chat') ||
-      req.originalUrl.includes('/lemon-squeezy') ||
-      req.path === '/health'
+      cleanPath.includes('/webhook') ||
+      cleanPath.includes('/shopify/callback') ||
+      cleanPath.includes('/shopify/chat') ||
+      cleanPath.includes('/lemon-squeezy') ||
+      cleanPath === '/health'
     );
   },
+
   message: {
     success: false,
     error: 'High traffic threshold reached. Please try again shortly.'
@@ -342,6 +344,18 @@ app.get('/', (req, res) => {
   return res.status(200).json({ status: 'online', service: 'GrowCoreBot API', uptime: Math.floor(process.uptime()), timestamp: new Date().toISOString() });
 });
 app.get('/health', async (req, res) => {
+  const secret = process.env.HEALTH_CHECK_SECRET;
+  const provided =
+    typeof req.headers['x-health-secret'] === 'string' ? req.headers['x-health-secret'] : '';
+  const isAuthorized =
+    Boolean(secret && provided) &&
+    Buffer.byteLength(provided, 'utf8') === Buffer.byteLength(secret, 'utf8') &&
+    crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(secret, 'utf8'));
+
+  if (!isAuthorized) {
+    return res.status(200).json({ status: 'ok' });
+  }
+
   try {
     const [{ redisConnection, getQueueHealthSummary }, { getLlmRouterHealth }] = await Promise.all([
       import('./config/queue.js'),
@@ -363,7 +377,6 @@ app.get('/health', async (req, res) => {
       queues,
       llm: getLlmRouterHealth(),
     });
-
   } catch (err) {
     return res.status(503).json({
       status: 'degraded',
@@ -371,6 +384,7 @@ app.get('/health', async (req, res) => {
     });
   }
 });
+
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 app.get('/robots.txt', (req, res) => res.status(200).send('User-agent: *\nDisallow: /'));

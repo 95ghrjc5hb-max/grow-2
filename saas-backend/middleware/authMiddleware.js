@@ -1,104 +1,103 @@
+import crypto from 'node:crypto';
 import { supabase } from '../config/supabase.js';
-import crypto from 'crypto';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const authenticateToken = async (req, res, next) => {
-  // 1. BYPASS: 【entity-Shopify¦canonical_name=Shopify】 callback e token thake na, tai auth chara jete dibo
-  // includes na, exact path check - nahole hacker bypass korte parbe
-  if (req.path && req.path.endsWith('/shopify/callback')) {
-    return next();
-  }
-
-  // 2. Authentication
   try {
     const authHeader = req.headers.authorization;
-    const token = authHeader && authHeader.split(' ')[1];
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
 
     if (!token || token === 'undefined' || token === 'null') {
       return res.status(401).json({
         success: false,
-        error: 'Authorization token missing.'
+        error: 'Authorization token missing.',
       });
     }
 
-    const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(token);
 
     if (authError || !user) {
       console.error('Token verification failed:', authError?.message);
       return res.status(401).json({
         success: false,
-        error: 'Invalid or expired session token.'
+        error: 'Invalid or expired session token.',
       });
     }
 
-    // SECURITY FIX: NEVER trust user.user_metadata.org_id (user nije change korte pare)
-    // Sudhu app_metadata (server-only) ba DB theke org nibo
-    let activeOrgId = null;
+    const { data: memberships, error: memberError } = await supabase
+      .from('organization_members')
+      .select('org_id, status, role, created_at')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: true });
 
-    // STEP A: Jodi user workspace switch korte chay, tahole check kore nibo se oi org er member kina
-    const requestedWorkspaceId = req.headers['x-workspace-id']
-      ? String(req.headers['x-workspace-id']).trim()
-      : null;
+    if (memberError) {
+      console.error('[AUTH] Failed to load organization memberships:', memberError.message);
+      return res.status(503).json({
+        success: false,
+        error: 'Unable to verify workspace membership right now. Please retry.',
+      });
+    }
 
-    if (requestedWorkspaceId && requestedWorkspaceId !== 'undefined' && requestedWorkspaceId !== 'null') {
-      const { data: checkMember } = await supabase
-        .from('organization_members')
-        .select('org_id')
-        .eq('user_id', user.id)
-        .eq('org_id', requestedWorkspaceId)
-        .maybeSingle();
+    const activeMemberships = (memberships || []).filter(
+      (m) => m?.org_id && String(m.status || '').trim().toLowerCase() === 'active'
+    );
+    const membershipByOrg = new Map(activeMemberships.map((m) => [String(m.org_id), m]));
 
-      if (checkMember?.org_id) {
-        activeOrgId = checkMember.org_id;
+    let activeMembership = null;
+
+    const rawWorkspaceHeader = req.headers['x-workspace-id'];
+    const requestedWorkspaceId = rawWorkspaceHeader ? String(rawWorkspaceHeader).trim() : '';
+
+    if (
+      requestedWorkspaceId &&
+      requestedWorkspaceId !== 'undefined' &&
+      requestedWorkspaceId !== 'null'
+    ) {
+      if (!UUID_REGEX.test(requestedWorkspaceId) || !membershipByOrg.has(requestedWorkspaceId)) {
+        return res.status(403).json({
+          success: false,
+          code: 'WORKSPACE_ACCESS_DENIED',
+          error: 'Forbidden: You do not have active access to the requested workspace.',
+        });
       }
+      activeMembership = membershipByOrg.get(requestedWorkspaceId);
     }
 
-    // STEP B: Header e valid org na thakle app_metadata theke nao
-    if (!activeOrgId) {
-      activeOrgId = user.app_metadata?.org_id || null;
+    const metaOrgId = user.app_metadata?.org_id ? String(user.app_metadata.org_id).trim() : null;
+    if (!activeMembership && metaOrgId && membershipByOrg.has(metaOrgId)) {
+      activeMembership = membershipByOrg.get(metaOrgId);
     }
 
-    // STEP C: Tao na thakle organization_members theke prothom org nao
-    if (!activeOrgId) {
-      const { data: member } = await supabase
-        .from('organization_members')
-        .select('org_id')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-
-      activeOrgId = member?.org_id || null;
+    if (!activeMembership && activeMemberships.length > 0) {
+      activeMembership = activeMemberships[0];
     }
 
-    // STEP D: Tao na thakle profiles theke nao
-    if (!activeOrgId) {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('org_id')
-        .eq('id', user.id)
-        .maybeSingle();
+    const activeOrgId = activeMembership?.org_id || null;
+    const activeRole = activeMembership?.role || null;
 
-      activeOrgId = profile?.org_id || null;
-    }
-
-    // Ager feature vange nai - full user + userId + org_id sob rakhlam
     req.user = {
       ...user,
       id: user.id,
       userId: user.id,
       email: user.email,
-      org_id: activeOrgId
+      org_id: activeOrgId,
+      org_role: activeRole,
     };
     req.orgId = activeOrgId;
     req.org_id = activeOrgId;
     req.userId = user.id;
+    req.orgRole = activeRole;
 
     return next();
   } catch (err) {
     console.error('Token Process Error:', err.message);
     return res.status(401).json({
       success: false,
-      error: 'Malformed authentication token.'
+      error: 'Malformed authentication token.',
     });
   }
 };
